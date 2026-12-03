@@ -37,10 +37,24 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Download weather
+        env:
+          WEATHER_MIRROR_URL: ${{ vars.WEATHER_MIRROR_URL }}
         run: |
+          # test_local.py only uses weather/<basename of the ResStock yml's weather_files_url>
+          WEATHER_URL=$(awk '/^weather_files_url:/ {print $2; exit}' resstock/project_national/national_baseline.yml)
+          WEATHER_ZIP=$(basename "$WEATHER_URL")
           mkdir weather
           cd weather
-          wget --quiet https://data.nlr.gov/system/files/156/BuildStock_TMY3_FIPS.zip
+          # shortcut: data.nlr.gov is down for maintenance; remove the mirror fallback once it is back
+          if ! wget --quiet "$WEATHER_URL"; then
+            if [ -z "$WEATHER_MIRROR_URL" ]; then
+              echo "::error::Weather download from $WEATHER_URL failed and the WEATHER_MIRROR_URL repository variable is not set"
+              exit 1
+            fi
+            echo "Weather download from $WEATHER_URL failed; using WEATHER_MIRROR_URL"
+            wget --quiet -O "$WEATHER_ZIP" "$WEATHER_MIRROR_URL"
+          fi
+          unzip -tq "$WEATHER_ZIP"
       - name: Download and Install OpenStudio
         run: |
           sudo snap install yq
@@ -108,11 +122,6 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: 3.12
-      - name: Download weather
-        run: |
-          mkdir weather
-          cd weather
-          wget --quiet https://data.nlr.gov/system/files/156/BuildStock_TMY3_FIPS.zip
       - name: Download and Install OpenStudio
         run: |
           sudo snap install yq
