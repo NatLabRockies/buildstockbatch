@@ -33,7 +33,7 @@ import tempfile
 import time
 import csv
 
-from buildstockbatch.base import BuildStockBatchBase, SimulationExists
+from buildstockbatch.base import BuildStockBatchBase, SimulationExists, timeseries_destination
 from buildstockbatch.utils import (
     log_error_details,
     get_error_details,
@@ -463,12 +463,14 @@ class SlurmBatch(BuildStockBatchBase):
                                 pass
 
                         # Clean up simulation directory
+                        ts_fs, ts_dir, key_buckets = timeseries_destination(cfg, output_dir)
                         cls.cleanup_sim_dir(
                             sim_dir,
-                            fs,
-                            f"{output_dir}/results/simulation_output/timeseries",
+                            ts_fs,
+                            ts_dir,
                             upgrade_id,
                             i,
+                            key_buckets=key_buckets,
                         )
 
         reporting_measures = cls.get_reporting_measures(cfg)

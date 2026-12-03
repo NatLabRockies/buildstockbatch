@@ -92,6 +92,33 @@ def keep_timeseries_column(col: str) -> bool:
     return True
 
 
+_timeseries_dest_cache: dict = {}
+
+
+def timeseries_destination(cfg, output_dir):
+    """Where a simulation's timeseries parquet goes: (filesystem, directory, key_buckets).
+
+    With ``postprocessing.raw_timeseries_s3`` the parquet goes straight to S3 and nothing lands
+    on the cluster filesystem. The filesystem object is cached per worker process: building one
+    is cheap but not free, and this is called once per simulation.
+    """
+    pp = cfg.get("postprocessing") or {}
+    if not pp.get("raw_timeseries_s3"):
+        return LocalFileSystem(), f"{output_dir}/results/simulation_output/timeseries", 0
+
+    s3_cfg = (pp.get("aws") or {}).get("s3")
+    if not s3_cfg:
+        raise ValidationError("postprocessing.raw_timeseries_s3 requires postprocessing.aws.s3 to say where to write.")
+    run_name = os.path.basename(str(output_dir).rstrip("/\\"))
+    ts_dir = f"{s3_cfg['bucket']}/{s3_cfg['prefix'].strip('/')}/{run_name}/timeseries_raw"
+    if ts_dir not in _timeseries_dest_cache:
+        import s3fs  # noqa: PLC0415  -- imported lazily; it is slow and only needed for this path
+
+        _timeseries_dest_cache[ts_dir] = s3fs.S3FileSystem()
+    # 256 prefixes per upgrade, from the first PUT rather than after S3 repartitions a hot one
+    return _timeseries_dest_cache[ts_dir], ts_dir, 256
+
+
 class BuildStockBatchBase(object):
     # http://openstudio-builds.s3-website-us-east-1.amazonaws.com
     CONTAINER_RUNTIME = None
@@ -240,7 +267,7 @@ class BuildStockBatchBase(object):
         return sim_id, sim_dir
 
     @staticmethod
-    def cleanup_sim_dir(sim_dir, dest_fs, simout_ts_dir, upgrade_id, building_id, low_disk=False):
+    def cleanup_sim_dir(sim_dir, dest_fs, simout_ts_dir, upgrade_id, building_id, low_disk=False, key_buckets=0):
         """Clean up the output directory for a single simulation.
 
         :param sim_dir: simulation directory
@@ -255,6 +282,12 @@ class BuildStockBatchBase(object):
         :type building_id: int
         :param low_disk: If true, remove the simulation directory entirely to save disk space
         :type low_disk: bool
+        :param key_buckets: If non-zero, insert a hash bucket directory between the upgrade and
+            the file, spreading the keys over this many prefixes. S3 scales request rate per
+            prefix and takes 30-60 minutes to repartition a hot one, so a run that opens with
+            tens of thousands of concurrent PUTs into ``up00/`` can be throttled before S3
+            reacts. Zero keeps the flat layout, which is what a POSIX destination wants.
+        :type key_buckets: int
         """
 
         # Convert the timeseries data to parquet
@@ -345,10 +378,11 @@ class BuildStockBatchBase(object):
             float64_cols = tsdf.select_dtypes(include=["float64"]).columns
             tsdf[float64_cols] = tsdf[float64_cols].astype("float32")
 
+            bucket = f"{building_id % key_buckets:02x}/" if key_buckets else ""
             postprocessing.write_dataframe_as_parquet(
                 tsdf,
                 dest_fs,
-                f"{simout_ts_dir}/up{upgrade_id:02d}/bldg{building_id:07d}.parquet",
+                f"{simout_ts_dir}/up{upgrade_id:02d}/{bucket}bldg{building_id:07d}.parquet",
             )
 
         if low_disk:
@@ -1131,9 +1165,15 @@ class BuildStockBatchBase(object):
             else:
                 do_timeseries = "timeseries_csv_export" in wfg_args.keys()
 
+            pp_cfg = self.cfg.get("postprocessing") or {}
+            # The consumer may read the raw per-building files instead of the combined ones.
+            do_combine = pp_cfg.get("combine_timeseries", True)
+
             fs = self.get_fs()
             if not skip_combine:
-                postprocessing.combine_results(fs, self.results_dir, self.cfg, do_timeseries=do_timeseries)
+                postprocessing.combine_results(
+                    fs, self.results_dir, self.cfg, do_timeseries=do_timeseries and do_combine
+                )
 
             aws_conf = self.cfg.get("postprocessing", {}).get("aws", {})
             if "s3" in aws_conf or "aws" in self.cfg:
@@ -1152,6 +1192,16 @@ class BuildStockBatchBase(object):
                         s3_bucket,
                         s3_prefix,
                     )
+
+            # keep_individual_timeseries named a cleanup that nothing ever called, so runs that
+            # asked for the per-simulation files to be removed kept them anyway. Under
+            # raw_timeseries_s3 there is nothing here to remove: the files went straight to S3.
+            if not pp_cfg.get("raw_timeseries_s3"):
+                postprocessing.remove_intermediate_files(
+                    fs,
+                    self.results_dir,
+                    keep_individual_timeseries=pp_cfg.get("keep_individual_timeseries", False),
+                )
         finally:
             if use_dask_cluster:
                 self.cleanup_dask()
