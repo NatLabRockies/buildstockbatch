@@ -233,6 +233,18 @@ def test_emissions_requires_electricity_factor(electricity_factor):
         generator.validate()
 
 
+@pytest.mark.parametrize("scenario_name", ["LRMER:MidCase_15", "LRMER_MidCase_15: Sampling Region"])
+def test_emissions_scenario_name_may_not_contain_a_colon(scenario_name):
+    """The name becomes one level of a timeseries column name, whose levels are separated by ": "."""
+    cfg = copy.deepcopy(test_cfg)
+    cfg["workflow_generator"]["args"] = {
+        "emissions": [{"scenario_name": scenario_name, "type": "CO2e", "elec_value": 392.6}]
+    }
+    generator = ResidentialHpxmlWorkflowGenerator(cfg, 10)
+    with pytest.raises(ValidationError, match="must not contain a colon"):
+        generator.validate()
+
+
 @pytest.mark.parametrize("upgrade", [0, None])
 def test_residential_hpxml(upgrade, dynamic_cfg):
     sim_id = "bldb1up1"

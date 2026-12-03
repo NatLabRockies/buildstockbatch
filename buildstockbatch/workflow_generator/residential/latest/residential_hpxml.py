@@ -56,6 +56,14 @@ class ResidentialHpxmlWorkflowGenerator(WorkflowGeneratorBase):
                 raise ValidationError(
                     f"Emissions scenario '{scenario['scenario_name']}' must specify exactly one of elec_folder or elec_value."
                 )
+            # The scenario name becomes one level of a timeseries column name, and the levels are
+            # separated by ": " (base.cleanup_sim_dir). A colon in the name would add a level that
+            # is not there, and the misparse would only show up 20 hours into a run.
+            if ":" in scenario["scenario_name"]:
+                raise ValidationError(
+                    f"Emissions scenario '{scenario['scenario_name']}' must not contain a colon: the name becomes "
+                    "part of a timeseries column name, whose levels are separated by ': '."
+                )
         return self.validate_measures_and_arguments()
 
     def reporting_measures(self):

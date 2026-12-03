@@ -33,7 +33,12 @@ import tempfile
 import time
 import csv
 
-from buildstockbatch.base import BuildStockBatchBase, SimulationExists, timeseries_destination
+from buildstockbatch.base import (
+    TIMESERIES_COLUMNS_KEY,
+    BuildStockBatchBase,
+    SimulationExists,
+    timeseries_destination,
+)
 from buildstockbatch.utils import (
     log_error_details,
     get_error_details,
@@ -291,6 +296,20 @@ class SlurmBatch(BuildStockBatchBase):
         logger.info("Waiting 60s to allow pkill to finish and release all files")
         time.sleep(60)
 
+        # Fold this job's timeseries column lists into one and record it beside the raw files.
+        # The key has to come off every dpout before they are written: read_results_json() turns
+        # the list of dpouts into a DataFrame, and a column holding a 170-element list per row
+        # would be both meaningless and large.
+        ts_columns = set()
+        for dpout in dpouts:
+            cols = dpout.pop(TIMESERIES_COLUMNS_KEY, None)
+            if cols:
+                ts_columns.update(cols)
+        if ts_columns:
+            ts_fs, ts_dir, _ = timeseries_destination(self.cfg, self.output_dir)
+            logger.info(f"Recording {len(ts_columns)} timeseries columns written by job {job_array_number}")
+            postprocessing.write_timeseries_columns(ts_fs, ts_dir, job_array_number, ts_columns)
+
         # Save the aggregated dpouts as a json file
         lustre_sim_out_dir = pathlib.Path(self.results_dir) / "simulation_output"
         results_json = lustre_sim_out_dir / f"results_job{job_array_number}.json.gz"
@@ -346,6 +365,7 @@ class SlurmBatch(BuildStockBatchBase):
     def run_building(cls, output_dir, cfg, n_datapoints, i, upgrade_idx=None):
         fs = LocalFileSystem()
         upgrade_id = 0 if upgrade_idx is None else upgrade_idx + 1
+        timeseries_columns = None
 
         try:
             sim_id, sim_dir = cls.make_sim_dir(i, upgrade_idx, os.path.join(cls.local_output_dir, "simulation_output"))
@@ -464,7 +484,7 @@ class SlurmBatch(BuildStockBatchBase):
 
                         # Clean up simulation directory
                         ts_fs, ts_dir, key_buckets = timeseries_destination(cfg, output_dir)
-                        cls.cleanup_sim_dir(
+                        timeseries_columns = cls.cleanup_sim_dir(
                             sim_dir,
                             ts_fs,
                             ts_dir,
@@ -475,6 +495,11 @@ class SlurmBatch(BuildStockBatchBase):
 
         reporting_measures = cls.get_reporting_measures(cfg)
         dpout = postprocessing.read_simulation_outputs(fs, reporting_measures, sim_dir, upgrade_id, i)
+        if timeseries_columns is not None and (cfg.get("postprocessing") or {}).get("raw_timeseries_s3"):
+            # Carried back to run_job_batch, which folds the job's lists into one and strips this
+            # key before the dpouts are written out. Only the raw-timeseries path needs it: the
+            # combine reads the superset off the files it is already opening.
+            dpout[TIMESERIES_COLUMNS_KEY] = timeseries_columns
         return dpout
 
     @staticmethod

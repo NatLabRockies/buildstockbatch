@@ -92,6 +92,10 @@ def keep_timeseries_column(col: str) -> bool:
     return True
 
 
+# Key under which run_building() hands a simulation's timeseries column names back to
+# run_job_batch(), which folds them and removes the key before the dpouts are written out.
+TIMESERIES_COLUMNS_KEY = "__timeseries_columns__"
+
 _timeseries_dest_cache: dict = {}
 
 
@@ -288,10 +292,17 @@ class BuildStockBatchBase(object):
             tens of thousands of concurrent PUTs into ``up00/`` can be throttled before S3
             reacts. Zero keeps the flat layout, which is what a POSIX destination wants.
         :type key_buckets: int
+        :return: the column names written to the timeseries parquet, or None if there was no
+            timeseries to write. The raw schema is ragged across buildings -- a home with no
+            garage, no PV and no heat pump has far fewer columns than one with all three -- and
+            nothing reads every file to find the superset, so each simulation reports its own
+            and the job folds them together (see ``write_timeseries_columns``).
+        :rtype: list[str] | None
         """
 
         # Convert the timeseries data to parquet
         # and copy it to the results directory
+        timeseries_columns = None
         output_dir = os.path.join(sim_dir, "run")
         timeseries_filepath = os.path.join(output_dir, "results_timeseries.csv")
         # FIXME: Allowing both names here for compatibility. Should consolidate on one timeseries filename.
@@ -384,10 +395,11 @@ class BuildStockBatchBase(object):
                 dest_fs,
                 f"{simout_ts_dir}/up{upgrade_id:02d}/{bucket}bldg{building_id:07d}.parquet",
             )
+            timeseries_columns = list(tsdf.columns)
 
         if low_disk:
             shutil.rmtree(sim_dir, ignore_errors=True)
-            return
+            return timeseries_columns
 
         # Remove files already in data_point.zip
         zipfilename = os.path.join(sim_dir, "run", "data_point.zip")
@@ -405,6 +417,8 @@ class BuildStockBatchBase(object):
         reports_dir = os.path.join(sim_dir, "reports")
         if os.path.isdir(reports_dir):
             shutil.rmtree(reports_dir, ignore_errors=True)
+
+        return timeseries_columns
 
     @classmethod
     def validate_project(cls, project_file):
@@ -1174,6 +1188,13 @@ class BuildStockBatchBase(object):
                 postprocessing.combine_results(
                     fs, self.results_dir, self.cfg, do_timeseries=do_timeseries and do_combine
                 )
+
+            # Publish the superset of the raw files' ragged columns, which the combine would
+            # otherwise have been the only thing to work out. Done whether or not the combine
+            # ran, because the consumer of the raw files needs it either way.
+            if do_timeseries and pp_cfg.get("raw_timeseries_s3"):
+                ts_fs, ts_dir, _ = timeseries_destination(self.cfg, self.output_dir)
+                postprocessing.combine_timeseries_columns(ts_fs, ts_dir)
 
             aws_conf = self.cfg.get("postprocessing", {}).get("aws", {})
             if "s3" in aws_conf or "aws" in self.cfg:

@@ -757,6 +757,46 @@ def publish_annual_results(fs, results_dir, cfg):
     logger.info("Publishing annual results completed.")
 
 
+TIMESERIES_COLUMNS_DIR = "_columns"
+TIMESERIES_COLUMNS_FILE = "_columns.json"
+
+
+def write_timeseries_columns(fs, ts_dir, job_num, columns):
+    """Record the timeseries columns one job wrote, for combine_timeseries_columns() to fold.
+
+    The raw per-simulation files have a ragged schema -- a home with no garage, no PV and no heat
+    pump carries far fewer columns than one with all three -- and a consumer that writes a single
+    Athena table has to reindex every building to the same superset. Collecting it this way folds
+    a few hundred to a few thousand column lists instead of reading the footer of every file
+    written, of which a full production run has tens of millions.
+    """
+    with fs.open(f"{ts_dir}/{TIMESERIES_COLUMNS_DIR}/job{job_num:03d}.json", "w") as f:
+        json.dump(sorted(columns), f)
+
+
+def combine_timeseries_columns(fs, ts_dir):
+    """Fold the per-job column lists into one sorted superset beside the raw timeseries.
+
+    Returns the superset. ``timestamp`` leads, as it does in the files themselves; the rest are
+    sorted, so the order does not depend on which job happened to report a column first.
+    """
+    job_files = fs.glob(f"{ts_dir}/{TIMESERIES_COLUMNS_DIR}/job*.json")
+    if not job_files:
+        raise ValueError(f"No per-job timeseries column lists found in {ts_dir}/{TIMESERIES_COLUMNS_DIR}")
+    all_cols = set()
+    for job_file in job_files:
+        with fs.open(job_file, "r") as f:
+            all_cols.update(json.load(f))
+    leading = [col for col in ("timestamp",) if col in all_cols]
+    all_cols.difference_update(leading)
+    superset = leading + sorted(all_cols)
+    logger.info(f"Folded {len(job_files)} job column lists into {len(superset)} timeseries columns")
+    with fs.open(f"{ts_dir}/{TIMESERIES_COLUMNS_FILE}", "w") as f:
+        json.dump(superset, f, indent=1)
+    logger.info(f"Written the timeseries column superset to {ts_dir}/{TIMESERIES_COLUMNS_FILE}")
+    return superset
+
+
 def remove_intermediate_files(fs, results_dir, keep_individual_timeseries=False):
     # Remove aggregated files to save space
     sim_output_dir = f"{results_dir}/simulation_output"

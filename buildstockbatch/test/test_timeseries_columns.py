@@ -1,10 +1,14 @@
 """Tests for the write-time timeseries column transforms in base.cleanup_sim_dir."""
 
 import datetime as dt
+import json
 
 import pandas as pd
 import pytest
 
+from fsspec.implementations.local import LocalFileSystem
+
+from buildstockbatch import postprocessing
 from buildstockbatch.base import keep_timeseries_column
 
 SCENARIO = "LRMER_MidCase_15 - Northern Grid West"
@@ -129,3 +133,35 @@ def test_the_wrap_is_actually_exercised_in_both_directions():
     east = (local + pd.Timedelta(hours=4)).astype("datetime64[s]") - pd.Timedelta(hours=5) - step
     assert west.iloc[-1].year == 2019, "Mountain building should spill past the end of the year"
     assert east.iloc[0].year == 2017, "Atlantic building should spill before the start of the year"
+
+
+def test_the_column_superset_is_folded_from_the_per_job_lists(tmp_path):
+    """The raw files are ragged, so the consumer needs the union of every job's columns."""
+    fs = LocalFileSystem(auto_mkdir=True)
+    ts_dir = tmp_path.as_posix()
+    # A home with a garage and PV, and one with neither: different columns, same timestamp
+    postprocessing.write_timeseries_columns(
+        fs, ts_dir, 1, ["timestamp", "End Use: Electricity: PV: kWh", "End Use: Electricity: Cooling: kWh"]
+    )
+    postprocessing.write_timeseries_columns(
+        fs, ts_dir, 2, ["timestamp", "End Use: Electricity: Cooling: kWh", "Temperature: Garage: F"]
+    )
+
+    superset = postprocessing.combine_timeseries_columns(fs, ts_dir)
+
+    # timestamp leads, as it does in the files; the rest are sorted, so the order does not
+    # depend on which job reported a column first
+    assert superset == [
+        "timestamp",
+        "End Use: Electricity: Cooling: kWh",
+        "End Use: Electricity: PV: kWh",
+        "Temperature: Garage: F",
+    ]
+    with open(tmp_path / postprocessing.TIMESERIES_COLUMNS_FILE) as f:
+        assert json.load(f) == superset
+
+
+def test_folding_no_column_lists_is_an_error(tmp_path):
+    """Silently publishing an empty superset would reindex every building to nothing."""
+    with pytest.raises(ValueError, match="No per-job timeseries column lists"):
+        postprocessing.combine_timeseries_columns(LocalFileSystem(auto_mkdir=True), tmp_path.as_posix())
