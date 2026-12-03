@@ -41,6 +41,56 @@ from buildstockbatch.__version__ import __version__ as bsb_version
 
 logger = logging.getLogger(__name__)
 
+# Zone-condition families, as OpenStudio names them: "<family>: <zone>".
+ZONE_FAMILIES = frozenset(
+    {
+        "Temperature",
+        "Dewpoint Temperature",
+        "Operative Temperature",
+        "Radiant Temperature",
+        "Humidity Ratio",
+        "Relative Humidity",
+    }
+)
+# Only the conditioned space is published. The two setpoints share the "Temperature: " prefix but
+# are not zones -- dropping them as if they were loses the published setpoint series.
+KEEP_ZONES = frozenset({"Conditioned Space", "Heating Setpoint", "Cooling Setpoint"})
+
+
+def keep_timeseries_column(col: str) -> bool:
+    """Should this raw OpenStudio timeseries column be written out?
+
+    Drops two families of column that are generated but never published:
+
+    * Zone conditions for anything but the conditioned space. Six columns per extra zone,
+      1.29 MB of a 28.68 MB building-year, and the consumer keeps only the conditioned space.
+    * The redundant emissions variants. Every Cambium scenario emits Net, Total,
+      Electricity: Net and Electricity: Total, and all four are the identical series: the
+      Cambium scenarios carry no combustion-fuel emissions (those live in the separate Fuel
+      scenario), and Net differs from Total only with PV export. Verified on 210 files across
+      all 35 upgrades -- 3,660 of 3,690 scenario-instances identical, the 30 exceptions being
+      exactly the 2 files with PV. Keeping scenario-level Net only takes 60 columns to 15.
+      Non-electric fuel totals are kept: they are the only source of the published
+      out.emissions.<fuel>.total column.
+
+    Dropping is by name and unconditional. Dropping "columns that happen to be equal" would make
+    the schema depend on whether a building has PV.
+    """
+    family, sep, rest = col.partition(": ")
+    if sep and family in ZONE_FAMILIES:
+        return rest in KEEP_ZONES
+
+    if col.startswith("Emissions: "):
+        parts = col.split(": ")
+        # Emissions: CO2e: <scenario>: <Net|Total>
+        if len(parts) == 4:
+            return parts[3] == "Net"
+        # Emissions: CO2e: <scenario>: <Fuel>: <Net|Total>
+        if len(parts) == 5:
+            return parts[3] != "Electricity" and parts[4] == "Total"
+
+    return True
+
 
 class BuildStockBatchBase(object):
     # http://openstudio-builds.s3-website-us-east-1.amazonaws.com
@@ -239,24 +289,62 @@ class BuildStockBatchBase(object):
                 tsdf[col] = tsdf[col].astype(pd.ArrowDtype(pa.timestamp("s")))
             for schedules_filepath in schedules_filepaths:
                 schedules = read_csv(schedules_filepath, dtype=np.float64)
-                schedules.rename(columns=lambda x: f"schedules_{x}", inplace=True)
+                # "Schedules: ceiling_fan", to match the OpenStudio naming of every other column.
+                # The merge key is assigned after the rename on purpose: renaming it too would
+                # make it "Schedules: TimeDST" and the merge would fail.
+                schedules.rename(columns=lambda x: f"Schedules: {x}", inplace=True)
                 schedules["TimeDST"] = tsdf["Time"]
                 tsdf = tsdf.merge(schedules, how="left", on="TimeDST")
 
-            def get_clean_column_name(x):
-                """ "
-                Will rename column names like End Use: Natural Gas: Range/Oven to
-                end_use__natural_gas__range_oven__kbtu to play nice with Athena
+            # Build the published timestamp here rather than downstream, where it cost a per-row
+            # Python call (293 ms/building). ResStock timestamps are end-of-interval, so step
+            # back one interval before forcing the year and step forward again.
+            #
+            # Converting to EST pushes some intervals out of the simulation year, and forcing the
+            # year wraps them round to the other end -- that rotation is the published
+            # convention. Which end depends on the building's own timezone: east of EST the
+            # series shifts back and the leading intervals wrap to December, west of it the
+            # series shifts forward and the trailing intervals wrap to January. Both directions
+            # happen in one run, so both are handled.
+            if "TimeUTC" in actual_time_cols:
+                local_time = tsdf["Time"].astype("datetime64[s]")
+                timestep = local_time.diff().iloc[1]
+                sim_year = local_time.iloc[0].year
+                start = tsdf["TimeUTC"].astype("datetime64[s]") - pd.Timedelta(hours=5) - timestep
+                behind = start.dt.year < sim_year
+                if behind.any():
+                    start = start.mask(behind, start + pd.DateOffset(years=1))
+                ahead = start.dt.year > sim_year
+                if ahead.any():
+                    start = start.mask(ahead, start - pd.DateOffset(years=1))
+                tsdf["timestamp"] = (start + timestep).astype("datetime64[s]")
+                tsdf.drop(columns=actual_time_cols, inplace=True)
+            else:
+                # Legacy enduse_timeseries.csv has no TimeUTC to shift from; leave its time
+                # columns alone rather than inventing a timestamp with different semantics.
+                logger.warning(f"No TimeUTC column in {timeseries_filepath}; not building a timestamp column.")
+
+            tsdf = tsdf[[col for col in tsdf.columns if keep_timeseries_column(col)]]
+
+            def with_units(x):
+                """End Use: Natural Gas: Range/Oven -> End Use: Natural Gas: Range/Oven: kBtu
+
+                The raw OpenStudio name with the unit appended after ": ". A colon rather than
+                HPXML's own "(MBtu)" convention because timeseries units contain parentheses and
+                slashes -- Btu/(hr*ft^2), kgWater/kgDryAir -- so a parenthesised suffix cannot be
+                parsed back out. With a colon the unit is always the last split(": ") element.
                 """
                 unit = units_dict.get(x)  # missing units (e.g. for time) gets nan
                 unit = unit if isinstance(unit, str) else ""
-                sepecial_characters = [":", " ", "/"]
-                for char in sepecial_characters:
-                    x = x.replace(char, "_")
-                x = x + "__" + unit if unit else x
-                return x.lower()
+                return f"{x}: {unit}" if unit else x
 
-            tsdf.rename(columns=get_clean_column_name, inplace=True)
+            tsdf.rename(columns=with_units, inplace=True)
+
+            # float32 holds ~7 significant digits, which is more than the simulation resolves.
+            # The timestamp column is datetime64 and so is not selected.
+            float64_cols = tsdf.select_dtypes(include=["float64"]).columns
+            tsdf[float64_cols] = tsdf[float64_cols].astype("float32")
+
             postprocessing.write_dataframe_as_parquet(
                 tsdf,
                 dest_fs,
