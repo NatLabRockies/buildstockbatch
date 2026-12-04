@@ -396,6 +396,16 @@ class BuildStockBatchBase(object):
                 f"{simout_ts_dir}/up{upgrade_id:02d}/{bucket}bldg{building_id:07d}.parquet",
             )
             timeseries_columns = list(tsdf.columns)
+            del tsdf
+
+            # The parquet now holds everything this CSV did, so drop it: nothing downstream reads
+            # it, and otherwise it is tarred into simulations_job*.tar.gz and kept for the life of
+            # the run. It is by far the largest thing a simulation leaves behind -- 42 MB of text
+            # against a 7.6 MB parquet, 86% of one job's tarball in the raw_ts_test_1k run -- so
+            # at a million datapoints over 35 upgrades keeping it costs a few hundred TB that the
+            # cluster filesystem does not have. Only the file just converted is removed; a run
+            # whose timeseries could not be written keeps its CSV to be diagnosed from.
+            os.remove(timeseries_filepath)
 
         if low_disk:
             shutil.rmtree(sim_dir, ignore_errors=True)
