@@ -757,6 +757,10 @@ def publish_annual_results(fs, results_dir, cfg):
     logger.info("Publishing annual results completed.")
 
 
+# Subdirectory of the run's S3 prefix that raw_timeseries_s3 writes the per-simulation parquet to.
+# upload_results() has to know the name so it does not mistake those files for a half-finished
+# upload of its own.
+RAW_TIMESERIES_SUBDIR = "timeseries_raw"
 TIMESERIES_COLUMNS_DIR = "_columns"
 TIMESERIES_COLUMNS_FILE = "_columns.json"
 
@@ -837,7 +841,17 @@ def upload_results(
     region_name = aws_conf.get("region_name", "us-west-2")
     s3 = boto3.resource("s3", region_name=region_name, config=S3_TRANSFER_CONFIG)
     bucket = s3.Bucket(s3_bucket)
-    existing_files = {f.key.removeprefix(s3_prefix_output) for f in bucket.objects.filter(Prefix=s3_prefix_output)}
+    # Under raw_timeseries_s3 the simulations have already written millions of parquet files to
+    # <s3_prefix_output>timeseries_raw/. They are this run's own output, not a previous upload, and
+    # nothing here ever writes into that subdirectory, so they must not count as existing files:
+    # otherwise every such run stops here, and --replace_existing would delete the timeseries.
+    raw_ts_subdir = RAW_TIMESERIES_SUBDIR + "/"
+    existing_keys = [
+        f.key
+        for f in bucket.objects.filter(Prefix=s3_prefix_output)
+        if not f.key.removeprefix(s3_prefix_output).startswith(raw_ts_subdir)
+    ]
+    existing_files = {key.removeprefix(s3_prefix_output) for key in existing_keys}
 
     if len(existing_files) > 0:
         logger.info(f"There are already {len(existing_files)} files in the s3 folder {s3_bucket}/{s3_prefix_output}.")
@@ -849,7 +863,11 @@ def upload_results(
                 f"Can't replace more than {MAX_REPLACE_FILES} files."
             )
         if replace_existing:
-            bucket.objects.filter(Prefix=s3_prefix_output).delete()
+            # Delete the keys counted above, one explicit list, rather than everything under the
+            # prefix: the raw timeseries excluded above are this run's output and must survive.
+            # DeleteObjects takes at most 1,000 keys a call and MAX_REPLACE_FILES allows 9,999.
+            for i in range(0, len(existing_keys), 1000):
+                bucket.delete_objects(Delete={"Objects": [{"Key": k} for k in existing_keys[i : i + 1000]]})
             logger.info(f"Deleted {len(existing_files)} files from s3://{s3_bucket}/{s3_prefix_output} folder.")
             logger.info(f"Now uploading all {len(all_files)} files.")
         else:
@@ -911,14 +929,24 @@ def create_athena_tables(aws_conf, tbl_prefix, s3_bucket, s3_prefix):
     s3 = boto3.resource("s3", region_name=region_name, config=S3_TRANSFER_CONFIG)
     bucket = s3.Bucket(s3_bucket)
     s3_path = f"s3://{s3_bucket}/{s3_prefix}"
-    n_existing_files = len(list(bucket.objects.filter(Prefix=s3_prefix)))
-    if n_existing_files == 0:
+    # Only whether anything is there matters, and under raw_timeseries_s3 this prefix holds tens of
+    # millions of objects, so stop at the first one instead of listing them all.
+    if not any(True for _ in bucket.objects.filter(Prefix=s3_prefix).limit(1)):
         logger.warning(f"There are no files in {s3_path}, Athena tables will not be created as intended")
         return
 
     glueClient = boto3.client("glue", region_name=region_name)
     crawlTarget = {
-        "S3Targets": [{"Path": s3_path, "Exclusions": ["**_metadata", "**_common_metadata"], "SampleSize": 2}]
+        "S3Targets": [
+            {
+                "Path": s3_path,
+                # Exclusions are relative to the include path. The raw per-simulation timeseries of
+                # a raw_timeseries_s3 run live under this prefix but are not a table: crawling them
+                # would walk tens of millions of objects and infer a partitioning no one wants.
+                "Exclusions": ["**_metadata", "**_common_metadata", f"{RAW_TIMESERIES_SUBDIR}/**"],
+                "SampleSize": 2,
+            }
+        ]
     }
     crawler_name = db_name + "_" + tbl_prefix
     tbl_prefix = tbl_prefix + "_"

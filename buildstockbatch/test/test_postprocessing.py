@@ -317,8 +317,51 @@ def test_replace_existing(basic_residential_project_file, mocker, scenario):
             continue_upload=scenario["continue_upload"],
         )
         if scenario["replace_existing"]:
-            # Assert that the mock S3's rm method was called, which means files are being replaced
-            mock_bucket.objects.filter.return_value.delete.assert_called()
+            # The existing key is deleted by name, not by wiping the whole prefix
+            mock_bucket.delete_objects.assert_called_once_with(
+                Delete={"Objects": [{"Key": "dummy/path/results.csv.gz"}]}
+            )
         else:
-            # Assert that the mock S3's rm method was not called
-            mock_bucket.objects.filter.return_value.delete.assert_not_called()
+            mock_bucket.delete_objects.assert_not_called()
+
+
+def test_upload_does_not_see_the_raw_timeseries_as_a_previous_upload(basic_residential_project_file, mocker):
+    """The per-simulation parquet of a raw_timeseries_s3 run shares the run's prefix.
+
+    It is this run's own output, so it must neither block the upload nor be deleted by
+    --replace_existing.
+    """
+    mocker.patch("s3fs.S3FileSystem", new=mocker.MagicMock())
+    mocker.patch("boto3.resource", new=mocker.MagicMock())
+
+    project_filename, results_dir = basic_residential_project_file(
+        {"postprocessing": {"aws": {"s3": {"bucket": "dummy", "prefix": "dummy"}}}}
+    )
+    mocker.patch.object(BuildStockBatchBase, "weather_dir", None)
+    mocker.patch.object(BuildStockBatchBase, "get_dask_client")
+    mocker.patch.object(BuildStockBatchBase, "results_dir", results_dir)
+    bsb = BuildStockBatchBase(project_filename)
+
+    results_path = pathlib.Path(results_dir)
+    (results_path / "simulation_output").mkdir(parents=True, exist_ok=True)
+    (results_path / "simulation_output" / "results_job0.json.gz").touch()
+    (results_path / "parquet").mkdir(parents=True, exist_ok=True)
+
+    mock_bucket = mocker.patch("boto3.resource").return_value.Bucket.return_value
+    objects_filter = mocker.MagicMock()
+    mock_bucket.objects.filter.return_value = objects_filter
+    run_prefix = f"dummy/{results_path.name}/"
+    objects_filter.__iter__.return_value = [
+        mocker.MagicMock(key=f"{run_prefix}{postprocessing.RAW_TIMESERIES_SUBDIR}/up00/a7/bldg0000001.parquet"),
+        mocker.MagicMock(key=f"{run_prefix}{postprocessing.RAW_TIMESERIES_SUBDIR}/up01/3f/bldg0000002.parquet"),
+    ]
+
+    # Nothing but raw timeseries is there, so this is a first upload: no flag needed, no error.
+    bsb.upload_results(
+        aws_conf=bsb.cfg.get("postprocessing", {}).get("aws", {}),
+        output_dir=results_dir,
+        results_dir=results_dir,
+        buildstock_csv_filename=None,
+    )
+    mock_bucket.delete_objects.assert_not_called()
+    objects_filter.delete.assert_not_called()

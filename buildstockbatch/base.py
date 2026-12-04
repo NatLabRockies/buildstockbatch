@@ -114,7 +114,7 @@ def timeseries_destination(cfg, output_dir):
     if not s3_cfg:
         raise ValidationError("postprocessing.raw_timeseries_s3 requires postprocessing.aws.s3 to say where to write.")
     run_name = os.path.basename(str(output_dir).rstrip("/\\"))
-    ts_dir = f"{s3_cfg['bucket']}/{s3_cfg['prefix'].strip('/')}/{run_name}/timeseries_raw"
+    ts_dir = f"{s3_cfg['bucket']}/{s3_cfg['prefix'].strip('/')}/{run_name}/{postprocessing.RAW_TIMESERIES_SUBDIR}"
     if ts_dir not in _timeseries_dest_cache:
         import s3fs  # noqa: PLC0415  -- imported lazily; it is slow and only needed for this path
 
