@@ -210,47 +210,48 @@ class DockerBatchBase(BuildStockBatchBase):
         # Only for ResStock: ComStock checkouts also have a postprocessing/ (comstockpostproc), which must not
         # be installed, so ComStock image builds stay exactly as before.
         local_postproc = pathlib.Path(self.buildstock_dir, "postprocessing")
-        resstock_src = root_path / "resstock-src"
+        resstock_src = None
         resstock_args = []
-        if (local_postproc / "resstockpostproc").is_dir():
-            shutil.rmtree(resstock_src, ignore_errors=True)
-            shutil.copytree(local_postproc, resstock_src / "postprocessing")
-            resstock_args = ["--build-arg", "RESSTOCK_PATH=/buildstock-batch/resstock-src"]
-            logger.info(f"Bundling resstockpostproc from {local_postproc}")
-        else:
-            logger.info(
-                f"No ResStock postprocessing in {self.buildstock_dir}; the image will not include resstockpostproc."
-            )
-
-        logger.info(f"Building docker image stage: {stage} from OpenStudio {self.os_version}")
-        # Use the buildx CLI: docker-py's legacy build API can't build linux/amd64 images on
-        # Docker Desktop's containerd image store (e.g. on Apple Silicon).
-        build_cmd = [
-            "docker",
-            "buildx",
-            "build",
-            "--platform",
-            "linux/amd64",
-            "--target",
-            stage,
-            "--build-arg",
-            f"OS_VER={self.os_version}",
-            "--build-arg",
-            f"CLOUD_PLATFORM={platform}",
-            *resstock_args,
-            "--progress",
-            "plain",
-            "--load",
-            "--tag",
-            self.docker_image,
-            str(root_path),
-        ]
         build_image_log = os.path.join(local_log_dir, "build_image.log")
         try:
+            if (local_postproc / "resstockpostproc").is_dir():
+                resstock_src = pathlib.Path(tempfile.mkdtemp(prefix="resstock-src-", dir=root_path))
+                shutil.copytree(local_postproc, resstock_src / "postprocessing")
+                resstock_args = ["--build-arg", f"RESSTOCK_PATH=/buildstock-batch/{resstock_src.name}"]
+                logger.info(f"Bundling resstockpostproc from {local_postproc}")
+            else:
+                logger.info(
+                    f"No ResStock postprocessing in {self.buildstock_dir}; the image will not include resstockpostproc."
+                )
+
+            logger.info(f"Building docker image stage: {stage} from OpenStudio {self.os_version}")
+            # Use the buildx CLI: docker-py's legacy build API can't build linux/amd64 images on
+            # Docker Desktop's containerd image store (e.g. on Apple Silicon).
+            build_cmd = [
+                "docker",
+                "buildx",
+                "build",
+                "--platform",
+                "linux/amd64",
+                "--target",
+                stage,
+                "--build-arg",
+                f"OS_VER={self.os_version}",
+                "--build-arg",
+                f"CLOUD_PLATFORM={platform}",
+                *resstock_args,
+                "--progress",
+                "plain",
+                "--load",
+                "--tag",
+                self.docker_image,
+                str(root_path),
+            ]
             with open(build_image_log, "w", encoding="utf-8") as f_out:
                 proc = subprocess.run(build_cmd, stdout=f_out, stderr=subprocess.STDOUT, text=True)
         finally:
-            shutil.rmtree(resstock_src, ignore_errors=True)
+            if resstock_src is not None:
+                shutil.rmtree(resstock_src, ignore_errors=True)
         if proc.returncode != 0:
             with open(build_image_log, encoding="utf-8", errors="replace") as f_in:
                 for line in f_in.readlines()[-50:]:

@@ -343,16 +343,22 @@ def test_build_image_uses_buildx(tmp_path, mocker, returncode):
 
 
 @pytest.mark.parametrize("postproc_pkg", ["resstockpostproc", "comstockpostproc", None])
-def test_build_image_bundles_resstock_postprocessing(tmp_path, mocker, postproc_pkg):
-    """build_image bundles a ResStock postprocessing/ and leaves ComStock (or no) postprocessing/ alone."""
+@pytest.mark.parametrize("returncode", [0, 1])
+def test_build_image_bundles_resstock_postprocessing(tmp_path, mocker, postproc_pkg, returncode):
+    """build_image bundles a ResStock postprocessing/, leaves ComStock alone, and cleans up even on failure."""
     has_postproc = postproc_pkg == "resstockpostproc"
     root_path = pathlib.Path(docker_base.__file__).parent.parent.parent
     seen_during_build = []
 
     def fake_run(cmd, *args, **kwargs):
         if cmd[:3] == ["docker", "buildx", "build"]:
-            seen_during_build.append((root_path / "resstock-src" / "postprocessing" / "pyproject.toml").exists())
-        return MagicMock(returncode=0, stdout="sha256:abc\n")
+            resstock_arg = next((a for a in cmd if a.startswith("RESSTOCK_PATH=")), None)
+            if resstock_arg:
+                staged_name = resstock_arg.split("/")[-1]
+                seen_during_build.append((root_path / staged_name / "postprocessing" / "pyproject.toml").exists())
+            else:
+                seen_during_build.append(False)
+        return MagicMock(returncode=returncode, stdout="sha256:abc\n")
 
     mocker.patch.object(docker_base.subprocess, "run", side_effect=fake_run)
     if postproc_pkg:
@@ -366,12 +372,35 @@ def test_build_image_bundles_resstock_postprocessing(tmp_path, mocker, postproc_
     dbb.docker_client.images.get.return_value.id = "sha256:abc"
     dbb.docker_client.containers.run.return_value = b"3.10.0"
 
-    dbb.build_image("aws")
+    if returncode:
+        with pytest.raises(RuntimeError, match="docker image build failed"):
+            dbb.build_image("aws")
+    else:
+        dbb.build_image("aws")
     cmd = docker_base.subprocess.run.call_args_list[0].args[0]
-    assert ("RESSTOCK_PATH=/buildstock-batch/resstock-src" in cmd) == has_postproc
+    resstock_arg = next((a for a in cmd if a.startswith("RESSTOCK_PATH=")), None)
+    assert (resstock_arg is not None) == has_postproc
+    if resstock_arg:
+        assert resstock_arg.startswith("RESSTOCK_PATH=/buildstock-batch/resstock-src-")
     # ComStock checkouts also have postprocessing/; bundling it would change (and break) ComStock image builds.
     assert seen_during_build == [has_postproc]
-    assert not (root_path / "resstock-src").exists()
+    assert not list(root_path.glob("resstock-src*"))
+
+
+def test_build_image_cleans_up_staged_postprocessing_on_copy_error(tmp_path, mocker):
+    """build_image removes the staged resstock-src-* directory even if shutil.copytree fails."""
+    root_path = pathlib.Path(docker_base.__file__).parent.parent.parent
+    (tmp_path / "postprocessing" / "resstockpostproc").mkdir(parents=True)
+    mocker.patch.object(docker_base.shutil, "copytree", side_effect=OSError("disk full"))
+
+    dbb = DockerBatchBase.__new__(DockerBatchBase)
+    dbb.cfg = {}
+    dbb.buildstock_dir = str(tmp_path)
+    dbb.os_version = "3.10.0"
+
+    with pytest.raises(OSError, match="disk full"):
+        dbb.build_image("aws")
+    assert not list(root_path.glob("resstock-src*"))
 
 
 def test_dockerfile_stage_args_declared_after_from():
