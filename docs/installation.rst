@@ -95,7 +95,7 @@ The easiest way to install BuildStockBatch is to use the provided install script
 
 The script looks for a ResStock checkout at ``../resstock`` and installs its
 ``postprocessing/`` module from there. If your checkout is elsewhere, set the
-``RESSTOCK_PATH`` environment variable; if no ``postprocessing/`` folder is
+``RESSTOCK_PATH`` environment variable; if no ``postprocessing/resstockpostproc`` folder is
 found, the script skips that step and prints a message:
 
 ::

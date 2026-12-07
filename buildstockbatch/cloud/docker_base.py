@@ -215,7 +215,8 @@ class DockerBatchBase(BuildStockBatchBase):
         build_image_log = os.path.join(local_log_dir, "build_image.log")
         try:
             if (local_postproc / "resstockpostproc").is_dir():
-                resstock_src = pathlib.Path(tempfile.mkdtemp(prefix="resstock-src-", dir=root_path))
+                # Stage outside the repo: per-build isolation, without changing the `COPY .` layer.
+                resstock_src = pathlib.Path(tempfile.mkdtemp(prefix="resstock-src-"))
                 # The root .dockerignore only matches top-level names, so drop local secrets, venvs and build
                 # leftovers here; they would otherwise ship in the image pushed to the registry.
                 shutil.copytree(
@@ -225,7 +226,7 @@ class DockerBatchBase(BuildStockBatchBase):
                         ".env", ".venv", "venv", ".git", "build", "*.egg-info", "__pycache__", ".pytest_cache"
                     ),
                 )
-                resstock_args = ["--build-arg", f"RESSTOCK_PATH=/buildstock-batch/{resstock_src.name}"]
+                resstock_args = ["--build-context", f"resstock={resstock_src / 'postprocessing'}"]
                 logger.info(f"Bundling resstockpostproc from {local_postproc}")
             else:
                 logger.info(

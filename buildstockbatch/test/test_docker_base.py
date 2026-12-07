@@ -348,20 +348,17 @@ def test_build_image_bundles_resstock_postprocessing(tmp_path, mocker, postproc_
     """build_image bundles a ResStock postprocessing/, leaves ComStock alone, and cleans up even on failure."""
     has_postproc = postproc_pkg == "resstockpostproc"
     root_path = pathlib.Path(docker_base.__file__).parent.parent.parent
-    staged_before = set(root_path.glob("resstock-src-*"))
-    seen_during_build = []
+    staged_dirs = []
     leaked_during_build = []
 
     def fake_run(cmd, *args, **kwargs):
         if cmd[:3] == ["docker", "buildx", "build"]:
-            resstock_arg = next((a for a in cmd if a.startswith("RESSTOCK_PATH=")), None)
-            if resstock_arg:
-                staged_name = resstock_arg.split("/")[-1]
-                staged = root_path / staged_name / "postprocessing"
-                seen_during_build.append((staged / "pyproject.toml").exists())
+            ctx = next((a for a in cmd if a.startswith("resstock=")), None)
+            if ctx:
+                staged = pathlib.Path(ctx.split("=", 1)[1])
+                staged_dirs.append(staged)
+                assert (staged / "pyproject.toml").exists()
                 leaked_during_build.extend(n for n in (".env", ".venv") if (staged / n).exists())
-            else:
-                seen_during_build.append(False)
         return MagicMock(returncode=returncode, stdout="sha256:abc\n")
 
     mocker.patch.object(docker_base.subprocess, "run", side_effect=fake_run)
@@ -385,22 +382,22 @@ def test_build_image_bundles_resstock_postprocessing(tmp_path, mocker, postproc_
     else:
         dbb.build_image("aws")
     cmd = docker_base.subprocess.run.call_args_list[0].args[0]
-    resstock_arg = next((a for a in cmd if a.startswith("RESSTOCK_PATH=")), None)
-    assert (resstock_arg is not None) == has_postproc
-    if resstock_arg:
-        assert resstock_arg.startswith("RESSTOCK_PATH=/buildstock-batch/resstock-src-")
+    # The postprocessing copy goes in a named build context, never as a build arg that busts the layer cache.
+    assert not any(a.startswith("RESSTOCK_PATH=") for a in cmd)
     # ComStock checkouts also have postprocessing/; bundling it would change (and break) ComStock image builds.
-    assert seen_during_build == [has_postproc]
+    assert len(staged_dirs) == int(has_postproc)
     assert leaked_during_build == []
-    assert set(root_path.glob("resstock-src-*")) == staged_before
+    for staged in staged_dirs:
+        # Staged outside the repo, so `COPY .` never sees it, and removed afterwards.
+        assert root_path not in staged.parents
+        assert not staged.parent.exists()
 
 
 def test_build_image_cleans_up_staged_postprocessing_on_copy_error(tmp_path, mocker):
     """build_image removes the staged resstock-src-* directory even if shutil.copytree fails."""
-    root_path = pathlib.Path(docker_base.__file__).parent.parent.parent
-    staged_before = set(root_path.glob("resstock-src-*"))
     (tmp_path / "postprocessing" / "resstockpostproc").mkdir(parents=True)
     mocker.patch.object(docker_base.shutil, "copytree", side_effect=OSError("disk full"))
+    mkdtemp = mocker.spy(docker_base.tempfile, "mkdtemp")
 
     dbb = DockerBatchBase.__new__(DockerBatchBase)
     dbb.cfg = {}
@@ -409,7 +406,7 @@ def test_build_image_cleans_up_staged_postprocessing_on_copy_error(tmp_path, moc
 
     with pytest.raises(OSError, match="disk full"):
         dbb.build_image("aws")
-    assert set(root_path.glob("resstock-src-*")) == staged_before
+    assert not pathlib.Path(mkdtemp.spy_return).exists()
 
 
 def test_dockerfile_stage_args_declared_after_from():
@@ -417,9 +414,8 @@ def test_dockerfile_stage_args_declared_after_from():
     root_path = pathlib.Path(docker_base.__file__).parent.parent.parent
     lines = (root_path / "Dockerfile").read_text().splitlines()
     from_idx = next(i for i, line in enumerate(lines) if line.startswith("FROM ") and "as buildstockbatch" in line)
-    for arg in ("CLOUD_PLATFORM", "RESSTOCK_PATH"):
-        arg_idx = next(i for i, line in enumerate(lines) if line.startswith(f"ARG {arg}"))
-        assert arg_idx > from_idx, f"ARG {arg} is declared before FROM, so it is empty inside the stage"
+    arg_idx = next(i for i, line in enumerate(lines) if line.startswith("ARG CLOUD_PLATFORM"))
+    assert arg_idx > from_idx, "ARG CLOUD_PLATFORM is declared before FROM, so it is empty inside the stage"
 
 
 def test_dockerfile_resolves_resstockpostproc_with_buildstockbatch():
@@ -428,9 +424,11 @@ def test_dockerfile_resolves_resstockpostproc_with_buildstockbatch():
     line = next(
         ln
         for ln in (root_path / "Dockerfile").read_text().splitlines()
-        if "uv pip install" in ln and "RESSTOCK_PATH" in ln
+        if "uv pip install" in ln and "/resstock-postprocessing" in ln
     )
     assert '"/buildstock-batch[${CLOUD_PLATFORM}]"' in line
+    # Bundling is requested but broken: fail the build rather than ship an image without resstockpostproc.
+    assert "exit 1" in (root_path / "Dockerfile").read_text().split("COPY --from=resstock", 1)[1].split("fi\n", 1)[0]
     assert "uv pip check" in line
 
 

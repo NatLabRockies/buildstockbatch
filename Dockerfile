@@ -1,15 +1,14 @@
 ARG OS_VER
+# Optional "resstock" build context: ResStock's postprocessing/ directory, bundled so
+# publish_annual_results works in cloud jobs (resstockpostproc is not on PyPI). The
+# default below is empty, so nothing is bundled. Pass a clean copy (no .env or .venv):
+#   docker buildx build --build-context resstock=/path/to/postprocessing-copy ...
+# A named context keeps the staged files out of `COPY .`, so the layer cache still works.
+FROM scratch AS resstock
+
 FROM --platform=linux/amd64 nrel/openstudio:$OS_VER as buildstockbatch
 # Stage ARGs must come after FROM; an ARG declared before FROM is empty inside the stage.
 ARG CLOUD_PLATFORM=aws
-# Optional: path, inside the image, to a ResStock checkout (or any directory) whose
-# postprocessing/ directory should be bundled into the image. Without this,
-# publish_annual_results will fail at runtime because resstockpostproc is not
-# installable from PyPI. Before building, copy the directory into the context
-# (from the buildstockbatch repo root, which `COPY .` puts at /buildstock-batch):
-#   mkdir -p resstock-src && cp -r ../resstock/postprocessing resstock-src/
-#   docker buildx build --build-arg RESSTOCK_PATH=/buildstock-batch/resstock-src ...
-ARG RESSTOCK_PATH=""
 ENV DEBIAN_FRONTEND=noninteractive
 COPY . /buildstock-batch/
 COPY nrel_root_ca.crt /usr/local/share/ca-certificates/
@@ -22,12 +21,12 @@ ENV PATH="$VIRTUAL_ENV/bin:/root/.local/bin:/root/.cargo/bin:$PATH"
 # 3.12: resstockpostproc requires Python >=3.12,<3.13, and CI tests buildstockbatch on 3.12.
 RUN uv python install 3.12
 RUN uv venv --python 3.12 "$VIRTUAL_ENV" && uv pip install "/buildstock-batch[${CLOUD_PLATFORM}]"
-# Bundle resstockpostproc so publish_annual_results works in cloud jobs.
-# resstockpostproc is not on PyPI, so it must be installed from a local checkout.
+# Bundle resstockpostproc from the resstock build context, if one was given.
 # Resolve it together with buildstockbatch so it can't move buildstockbatch's pins.
-RUN if [ -n "$RESSTOCK_PATH" ]; then \
-    test -d "$RESSTOCK_PATH/postprocessing" || { echo "RESSTOCK_PATH=$RESSTOCK_PATH has no postprocessing/ directory in the image" >&2; exit 1; }; \
-    uv pip install "/buildstock-batch[${CLOUD_PLATFORM}]" "$RESSTOCK_PATH/postprocessing" && uv pip check; \
+COPY --from=resstock / /resstock-postprocessing/
+RUN if [ -n "$(ls -A /resstock-postprocessing)" ]; then \
+    test -f /resstock-postprocessing/pyproject.toml || { echo "The resstock build context has no pyproject.toml; pass ResStock's postprocessing/ directory" >&2; exit 1; }; \
+    uv pip install "/buildstock-batch[${CLOUD_PLATFORM}]" /resstock-postprocessing && uv pip check; \
     fi
 
 # Base plus custom gems

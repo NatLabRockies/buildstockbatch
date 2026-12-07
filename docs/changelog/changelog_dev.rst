@@ -98,15 +98,16 @@ Development Changelog
         :tags: docker, feature
         :pullreq: 542
 
-        The Dockerfile accepts an optional RESSTOCK_PATH build arg pointing to
-        a directory inside the build context that holds ResStock's
-        postprocessing/ directory; when set, resstockpostproc is installed
-        into the image via uv pip (the build fails if postprocessing/ is
-        missing). When the project's postprocessing/ contains
-        resstockpostproc (ResStock, not ComStock), the aws, gcp, and k8s
-        backends copy it into the build context (without .env, .venv or
-        build leftovers) and pass this arg, so publish_annual_results works
-        in cloud jobs. The image's Python
+        The Dockerfile accepts an optional ``resstock`` build context
+        (``--build-context resstock=<postprocessing dir>``); when given,
+        resstockpostproc is installed into the image in the same uv resolve
+        as buildstockbatch, followed by ``uv pip check`` (the build fails if
+        the context has no pyproject.toml). When the project's
+        postprocessing/ contains resstockpostproc (ResStock, not ComStock),
+        the aws, gcp, and k8s backends stage a copy outside the repo
+        (without .env, .venv or build leftovers) and pass it as that
+        context, so publish_annual_results works in cloud jobs and the
+        Docker layer cache is kept. The image's Python
         venv moves from 3.11 to 3.12, which resstockpostproc requires.
         install.sh is now non-interactive (no read -p) and
         reads the ResStock location from the RESSTOCK_PATH environment

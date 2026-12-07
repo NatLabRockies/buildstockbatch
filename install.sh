@@ -42,7 +42,8 @@ INSTALL_POSTPROCESSING=false
 # Function to check if a path has a valid postprocessing folder
 check_postprocessing() {
   local path=$1
-  if [ -d "$path" ] && [ -d "$path/postprocessing" ]; then
+  # resstockpostproc only: a ComStock checkout also has postprocessing/ (comstockpostproc), which must not be installed.
+  if [ -d "$path/postprocessing/resstockpostproc" ]; then
     RESSTOCK_PATH="$path"
     INSTALL_POSTPROCESSING=true
     return 0
@@ -55,7 +56,7 @@ if check_postprocessing "$RESSTOCK_PATH"; then
   echo "Found existing ResStock folder with postprocessing at $RESSTOCK_PATH"
 else
   if [ -d "$RESSTOCK_PATH" ]; then
-    echo "WARNING: Found ResStock folder at $RESSTOCK_PATH but it has no postprocessing folder. Skipping postprocessing installation."
+    echo "WARNING: Found ResStock folder at $RESSTOCK_PATH but it has no postprocessing/resstockpostproc folder. Skipping postprocessing installation."
   else
     echo "ResStock folder not found at $RESSTOCK_PATH. Skipping postprocessing installation."
   fi
