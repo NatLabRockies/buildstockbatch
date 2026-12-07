@@ -95,6 +95,17 @@ Development Changelog
         ``2025.12.03`` generator remains available for existing projects.
 
     .. change::
+        :tags: docker, feature
+        :pullreq: 542
+
+        Bundle resstockpostproc into cloud Docker images so
+        publish_annual_results works on aws, gcp, and k8s backends.
+        install.sh is now non-interactive (no read -p), and the Dockerfile
+        accepts an optional RESSTOCK_PATH build arg pointing to a ResStock
+        checkout inside the build context. When set and its postprocessing/
+        directory exists, resstockpostproc is installed via uv pip.
+
+    .. change::
         :tags: k8s, bugfix
         :pullreq: 541
 
