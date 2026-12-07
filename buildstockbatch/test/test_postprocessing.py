@@ -371,6 +371,112 @@ def test_upload_does_not_see_the_raw_timeseries_as_a_previous_upload(basic_resid
     objects_filter.delete.assert_not_called()
 
 
+def _dpouts_from_raw_simulations(fs, sim_out_dir, reporting_measures=()):
+    """Rebuild the dpouts a job would have aggregated, from the raw simulation output."""
+    dpouts = []
+    for filename in sim_out_dir.rglob("data_point_out.json"):
+        sim_dir = str(filename.parent.parent)
+        upgrade_id = int(re.search(r"up(\d+)", sim_dir).group(1))
+        building_id = int(re.search(r"bldg(\d+)", sim_dir).group(1))
+        dpouts.append(
+            postprocessing.read_simulation_outputs(fs, list(reporting_measures), sim_dir, upgrade_id, building_id)
+        )
+    return dpouts
+
+
+def test_write_job_results_keeps_every_column(basic_residential_project_file, tmp_path):
+    """A job writes one parquet file, and no column is lost on the way in."""
+    _, results_dir = basic_residential_project_file(raw=True)
+    fs = LocalFileSystem()
+    dpouts = _dpouts_from_raw_simulations(fs, pathlib.Path(results_dir) / "simulation_output")
+    assert {d["upgrade"] for d in dpouts} == {0, 1}
+
+    postprocessing.write_job_results(fs, str(tmp_path), 7, dpouts)
+
+    written = pd.read_parquet(tmp_path / postprocessing.RESULTS_PARQUET_DIR / "results_job7.parquet")
+    assert len(written) == len(dpouts)
+    assert (written["job_id"] == 7).all()  # job_id is a column now, not something parsed from the filename
+    assert sorted(written["upgrade"].unique()) == [0, 1]
+    # UpgradeCosts.* exist only on the upgrade rows, which are not the first dpout, and
+    # step_failures only on the failed one. pyarrow takes its column names from the first row
+    # alone, so without the padding in write_job_results these would be dropped without a word.
+    assert set().union(*(d.keys() for d in dpouts)) <= set(written.columns)
+    assert written["UpgradeCosts.option_01_cost_usd"].notna().any()
+    assert written["step_failures"].notna().any()
+
+
+def test_write_job_results_with_no_simulations(tmp_path, caplog):
+    """A job that produced nothing writes no file and says so, rather than an unreadable one."""
+    caplog.set_level(logging.WARNING, logger="buildstockbatch.postprocessing")
+    postprocessing.write_job_results(LocalFileSystem(), str(tmp_path), 3, [])
+
+    assert not (tmp_path / postprocessing.RESULTS_PARQUET_DIR).exists()
+    assert any("no simulation results" in record.message for record in caplog.records)
+
+
+def test_job_parquet_and_json_gz_give_the_same_annual_results(basic_residential_project_file):
+    """The parquet job layout produces what the legacy results_job*.json.gz produced.
+
+    Runs combine_results over both layouts of the same simulations and compares the annual
+    parquet, which is the whole point of the change: the layout is faster to write and read but
+    must not alter a single value.
+    """
+    project_filename, results_dir = basic_residential_project_file(raw=True)
+    fs = LocalFileSystem()
+    results_dir = pathlib.Path(results_dir)
+    sim_out_dir = results_dir / "simulation_output"
+    dpouts = _dpouts_from_raw_simulations(fs, sim_out_dir)
+    cfg = get_project_configuration(project_filename)
+
+    annual = ("parquet/baseline/results_up00.parquet", "parquet/upgrades/upgrade=1/results_up01.parquet")
+
+    with gzip.open(sim_out_dir / "results_job0.json.gz", "wt", encoding="utf-8") as f:
+        json.dump(dpouts, f)
+    postprocessing.combine_results(fs, results_dir, cfg, do_timeseries=False)
+    from_json = {path: pd.read_parquet(results_dir / path) for path in annual}
+
+    shutil.rmtree(results_dir / "parquet")
+    (sim_out_dir / "results_job0.json.gz").unlink()
+    postprocessing.write_job_results(fs, str(sim_out_dir), 0, dpouts)
+    postprocessing.combine_results(fs, results_dir, cfg, do_timeseries=False)
+    from_parquet = {path: pd.read_parquet(results_dir / path) for path in annual}
+
+    for path in annual:
+        pd.testing.assert_frame_equal(
+            from_parquet[path].sort_index(axis=1), from_json[path].sort_index(axis=1), check_dtype=False
+        )
+
+
+def test_a_column_only_one_job_produced_survives(basic_residential_project_file):
+    """Jobs write independently, so the run's columns are the union of theirs, not the first's.
+
+    dd.read_parquet over a set of files takes its columns from the first file alone, so a column
+    that job 0 never produced -- an upgrade cost where that job ran only baselines, a step failure
+    where none of its simulations failed -- would be dropped from the whole run without a word.
+    """
+    project_filename, results_dir = basic_residential_project_file(raw=True)
+    fs = LocalFileSystem()
+    results_dir = pathlib.Path(results_dir)
+    sim_out_dir = results_dir / "simulation_output"
+    dpouts = _dpouts_from_raw_simulations(fs, sim_out_dir)
+
+    # Split the simulations across two jobs so that one of them alone has the upgrade columns
+    baselines = [d for d in dpouts if d["upgrade"] == 0]
+    upgrades = [d for d in dpouts if d["upgrade"] == 1]
+    assert baselines and upgrades
+    postprocessing.write_job_results(fs, str(sim_out_dir), 0, baselines)
+    postprocessing.write_job_results(fs, str(sim_out_dir), 1, upgrades)
+    assert "UpgradeCosts.option_01_cost_usd" not in pd.read_parquet(
+        sim_out_dir / postprocessing.RESULTS_PARQUET_DIR / "results_job0.parquet"
+    )
+
+    postprocessing.combine_results(fs, results_dir, get_project_configuration(project_filename), do_timeseries=False)
+
+    up01 = pd.read_parquet(results_dir / "parquet" / "upgrades" / "upgrade=1" / "results_up01.parquet")
+    assert "upgrade_costs.option_01_cost_usd" in up01.columns
+    assert up01["upgrade_costs.option_01_cost_usd"].notna().any()
+
+
 def test_annual_results_are_parquet_only(basic_residential_project_file, mocker):
     """Every upgrade lands as parquet, no CSVs are written, and the staged copy is cleaned up."""
     project_filename, results_dir = basic_residential_project_file()

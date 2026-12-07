@@ -14,7 +14,6 @@ import argparse
 from dask.distributed import Client
 import datetime as dt
 from fsspec.implementations.local import LocalFileSystem
-import gzip
 import itertools
 from joblib import delayed, Parallel
 import json
@@ -310,12 +309,9 @@ class SlurmBatch(BuildStockBatchBase):
             logger.info(f"Recording {len(ts_columns)} timeseries columns written by job {job_array_number}")
             postprocessing.write_timeseries_columns(ts_fs, ts_dir, job_array_number, ts_columns)
 
-        # Save the aggregated dpouts as a json file
+        # Save the aggregated dpouts as parquet, partitioned by upgrade
         lustre_sim_out_dir = pathlib.Path(self.results_dir) / "simulation_output"
-        results_json = lustre_sim_out_dir / f"results_job{job_array_number}.json.gz"
-        logger.info(f"Writing results to {results_json}")
-        with gzip.open(results_json, "wt", encoding="utf-8") as f:
-            json.dump(dpouts, f)
+        postprocessing.write_job_results(LocalFileSystem(), str(lustre_sim_out_dir), job_array_number, dpouts)
 
         # Compress simulation results
         if self.cfg.get("max_minutes_per_sim") is not None:
@@ -778,12 +774,14 @@ class SlurmBatch(BuildStockBatchBase):
                 )
 
             # Delete simulation results for jobs we're about to rerun
+            sim_output_path = results_path / "simulation_output"
             files_to_delete = [
-                f"simulations_job{job_array_id}.tar.gz",
-                f"results_job{job_array_id}.json.gz",
+                sim_output_path / f"simulations_job{job_array_id}.tar.gz",
+                sim_output_path / postprocessing.RESULTS_PARQUET_DIR / f"results_job{job_array_id}.parquet",
+                sim_output_path / f"results_job{job_array_id}.json.gz",
             ]
-            for filename in files_to_delete:
-                (results_path / "simulation_output" / filename).unlink(missing_ok=True)
+            for filepath in files_to_delete:
+                filepath.unlink(missing_ok=True)
 
         # Clear out postprocessed data so we can start from a clean slate
         dirs_to_delete = [
