@@ -429,7 +429,6 @@ def test_build_image_list_gems_container_error_without_stderr(tmp_path, mocker):
 )
 def test_cloud_backends_use_crop_local_image_tag(module, cls):
     """CROP builds use their own local tag, so they never overwrite the nrel/buildstockbatch image used for ComStock."""
-    import importlib
-
-    backend = getattr(importlib.import_module(module), cls)
+    # importorskip: an `install.sh aws` env lacks the gcp/k8s extras.
+    backend = getattr(pytest.importorskip(module), cls)
     assert backend.docker_image.fget(None) == "nrel/buildstockbatch-crop"
