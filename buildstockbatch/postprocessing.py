@@ -781,9 +781,6 @@ def combine_results(fs, results_dir, cfg, do_timeseries=True):
         logger.info("Writing timeseries metadata files")
         write_metadata_files(fs, ts_dir, partition_columns)
 
-    if cfg.get("postprocessing", {}).get("publish_annual_results", False):
-        publish_annual_results(fs, results_dir, cfg)
-
 
 def _get_publication_col_maps():
     # Deferred import: resstockpostproc is only required when publish_annual_results is enabled

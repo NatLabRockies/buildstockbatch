@@ -249,6 +249,80 @@ def test_validate_publish_annual_results_unsupported_sampler(basic_residential_p
         BuildStockBatchBase.validate_publish_annual_results(project_filename)
 
 
+def test_validate_publish_annual_results_force(basic_residential_project_file, mocker):
+    """--publishannualonly publishes with the config flag off, so its checks must still run."""
+    mocker.patch("importlib.util.find_spec", return_value=object())
+    project_filename, _ = basic_residential_project_file(
+        {"schema_version": "0.6", "sampler": {"type": "commercial_sobol", "args": {}}}
+    )
+    # Without force the config flag is off, so validation is a no-op
+    assert BuildStockBatchBase.validate_publish_annual_results(project_filename)
+    with pytest.raises(ValidationError, match="not supported by publish_annual_results"):
+        BuildStockBatchBase.validate_publish_annual_results(project_filename, force=True)
+
+
+def _mock_publication_pipeline(mocker, results_dir):
+    """Patch out everything publish_annual_results would reach outside bsb."""
+    mocker.patch.object(BuildStockBatchBase, "weather_dir", None)
+    mocker.patch.object(BuildStockBatchBase, "get_dask_client")
+    mocker.patch.object(BuildStockBatchBase, "results_dir", results_dir)
+    mocker.patch.object(postprocessing, "_missing_quota_publication_columns", return_value=[])
+    return mocker.patch.object(postprocessing, "get_annual_publishing_pipeline", return_value=mocker.MagicMock())
+
+
+def test_combine_results_does_not_publish(basic_residential_project_file, mocker):
+    """Publishing is a step of process_results now, not the tail of the combine."""
+    project_filename, results_dir = basic_residential_project_file(
+        {"schema_version": "0.6", "postprocessing": {"publish_annual_results": True}}
+    )
+    mock_get_pipeline = _mock_publication_pipeline(mocker, results_dir)
+
+    cfg = get_project_configuration(project_filename)
+    postprocessing.combine_results(LocalFileSystem(), results_dir, cfg, do_timeseries=False)
+
+    mock_get_pipeline.assert_not_called()
+
+
+def test_publish_only_runs_nothing_else(basic_residential_project_file, mocker):
+    """publish_only publishes and does not combine, upload or clean up."""
+    project_filename, results_dir = basic_residential_project_file(
+        {
+            "schema_version": "0.6",
+            "postprocessing": {
+                "publish_annual_results": True,
+                "aws": {"s3": {"bucket": "testbucket", "prefix": "testprefix"}},
+            },
+        }
+    )
+    mock_get_pipeline = _mock_publication_pipeline(mocker, results_dir)
+    mock_combine = mocker.patch.object(postprocessing, "combine_results")
+    mock_upload = mocker.patch.object(BuildStockBatchBase, "upload_results")
+    mock_remove = mocker.patch.object(postprocessing, "remove_intermediate_files")
+
+    BuildStockBatchBase(project_filename).process_results(publish_only=True)
+
+    assert mock_get_pipeline.return_value.call_count == 1
+    mock_combine.assert_not_called()
+    mock_upload.assert_not_called()
+    mock_remove.assert_not_called()
+
+
+def test_publish_only_ignores_the_config_flag(basic_residential_project_file, mocker):
+    """--publishannualonly publishes even when postprocessing:publish_annual_results is off,
+    which is what lets a project keep postprocessing and publishing apart."""
+    project_filename, results_dir = basic_residential_project_file({"schema_version": "0.6"})
+    mock_get_pipeline = _mock_publication_pipeline(mocker, results_dir)
+    mocker.patch.object(postprocessing, "combine_results")
+
+    bsb = BuildStockBatchBase(project_filename)
+    # A normal run with the flag off publishes nothing ...
+    bsb.process_results()
+    mock_get_pipeline.return_value.assert_not_called()
+    # ... but asking for it explicitly does
+    bsb.process_results(publish_only=True)
+    assert mock_get_pipeline.return_value.call_count == 1
+
+
 def test_validate_publish_annual_results_missing_package(basic_residential_project_file, mocker):
     mocker.patch("importlib.util.find_spec", return_value=None)
     project_filename, _ = basic_residential_project_file(

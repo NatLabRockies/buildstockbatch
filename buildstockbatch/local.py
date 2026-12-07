@@ -495,6 +495,12 @@ def main():
         action="store_true",
     )
     group.add_argument("--samplingonly", help="Run the sampling only.", action="store_true")
+    group.add_argument(
+        "--publishannualonly",
+        help="Only publish the annual results, useful when postprocessing is already done."
+        " Runs regardless of the postprocessing:publish_annual_results flag in the yaml.",
+        action="store_true",
+    )
     args = parser.parse_args()
     if not os.path.isfile(args.project_filename):
         raise FileNotFoundError(f"The project file {args.project_filename} doesn't exist")
@@ -503,8 +509,14 @@ def main():
     LocalBatch.validate_project(args.project_filename)
     if args.validateonly:
         return
+    # --publishannualonly publishes whether or not the yaml asks for it, so the publication
+    # checks that validate_project skips in that case have to be forced here.
+    if args.publishannualonly:
+        LocalBatch.validate_publish_annual_results(args.project_filename, force=True)
     batch = LocalBatch(args.project_filename)
-    if not (args.postprocessonly or args.uploadonly or args.validateonly or args.continue_upload):
+    if not (
+        args.postprocessonly or args.uploadonly or args.validateonly or args.continue_upload or args.publishannualonly
+    ):
         batch.run_batch(
             n_jobs=args.j,
             measures_only=args.measures_only,
@@ -513,7 +525,11 @@ def main():
         )
     if args.measures_only or args.samplingonly:
         return
-    if args.uploadonly:
+    if args.publishannualonly:
+        # The publication pipeline is polars, not dask, so a cluster would only compete with
+        # it for the memory it needs.
+        batch.process_results(publish_only=True, use_dask_cluster=False)
+    elif args.uploadonly:
         batch.process_results(skip_combine=True)
     elif args.continue_upload:
         batch.process_results(skip_combine=True, continue_upload=True)

@@ -116,3 +116,16 @@ Development Changelog
         optional ``segment_family_vars`` argument defaults to ``Sampling Region``, ``Geometry Building Type
         RECS`` and ``Heating Fuel`` (those that are also segment variables); an empty list turns the
         guarantee off. ResStock branches without the guarantee ignore the key.
+
+    .. change::
+        :tags: postprocessing, feature
+
+        ``publish_annual_results`` is now a step of its own at the end of ``process_results``, rather than
+        the last two lines of ``combine_results``, and a new ``--publishannualonly`` flag on
+        ``buildstock_local`` and ``buildstock_kestrel`` runs that step alone against the annual parquet an
+        earlier postprocessing run wrote. The flag publishes whether or not
+        ``postprocessing:publish_annual_results`` is set, so a project can leave the option off and publish
+        separately. Publishing also moves after the S3 upload and the Athena tables, which it shares no files
+        with. On Kestrel the flag submits a single-node job sized by the new ``kestrel:publication:`` section,
+        rather than the heterogeneous postprocessing job: the publication pipeline is polars and never used
+        the dask scheduler or worker nodes that job allocates.

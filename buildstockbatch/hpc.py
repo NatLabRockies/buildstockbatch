@@ -706,6 +706,78 @@ class SlurmBatch(BuildStockBatchBase):
         for line in resp.stdout.split("\n"):
             logger.debug("sbatch: {}".format(line))
 
+    def queue_publish_annual_results(self, hipri=False):
+        """Queue a job that only runs publish_annual_results against an existing parquet tree.
+
+        Deliberately not the heterogeneous job queue_post_processing submits. The publication
+        pipeline is polars with its own thread pool, not dask, so a scheduler and a pack group
+        of worker nodes would sit idle for the whole run. This is one node, sized for a single
+        process that holds the simulation outputs resident and assembles one geography at a
+        time.
+        """
+        hpc_cfg = self.cfg[self.HPC_NAME]
+        account = hpc_cfg["account"]
+        pub_cfg = hpc_cfg.get("publication", {})
+        walltime = pub_cfg.get("time", self.DEFAULT_PUBLICATION_TIME)
+        memory = pub_cfg.get("node_memory_mb", self.DEFAULT_POSTPROCESSING_NODE_MEMORY_MB)
+
+        parquet_dir = pathlib.Path(self.output_dir, "results", "parquet")
+        if not parquet_dir.exists():
+            raise FileNotFoundError(
+                f"{parquet_dir} does not exist, so there are no annual results to publish. "
+                "Run postprocessing before --publishannualonly."
+            )
+
+        print(f"Submitting a single-node publication job with {memory}MB of memory.")
+
+        # Move the old log aside to make way for the new one
+        logpath = pathlib.Path(self.output_dir, "publish_annual.out")
+        if logpath.exists():
+            last_mod_date = dt.datetime.fromtimestamp(os.path.getmtime(logpath))
+            shutil.move(logpath, logpath.parent / f"{logpath.stem}_{last_mod_date:%Y%m%d%H%M}{logpath.suffix}")
+
+        env_export = {
+            "PROJECTFILE": self.project_filename,
+            "OUT_DIR": self.output_dir,
+            "MEMORY": str(memory),
+        }
+        env_export.update(self._queue_jobs_env_vars())
+        here = os.path.dirname(os.path.abspath(__file__))
+        hpc_publish_sh = os.path.join(here, f"{self.HPC_NAME}_publish_annual.sh")
+
+        args = [
+            "sbatch",
+            "--tmp=1000000",
+            "--account={}".format(account),
+            "--partition=nvme",
+            "--time={}".format(walltime),
+            "--mem={}".format(memory),
+            "--nodes=1",
+            "--export={}".format(",".join(env_export.keys())),
+            "--job-name=bstkpub",
+            "--output=publish_annual.out",
+            hpc_publish_sh,
+        ]
+
+        if os.environ.get("SLURM_JOB_QOS"):
+            args.insert(-1, "--qos={}".format(os.environ.get("SLURM_JOB_QOS")))
+        elif hipri:
+            args.insert(-1, "--qos=high")
+
+        env = {}
+        env.update(os.environ)
+        env.update(env_export)
+        resp = subprocess.run(
+            args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=env,
+            encoding="utf-8",
+            cwd=self.output_dir,
+        )
+        for line in resp.stdout.split("\n"):
+            logger.debug("sbatch: {}".format(line))
+
     def get_dask_client(self):
         # Keep this, helpful for debugging on a bigmem node
         # from dask.distributed import LocalCluster
@@ -805,6 +877,10 @@ class KestrelBatch(SlurmBatch):
     DEFAULT_NODE_MEMORY_MB = 246000  # Standard node on Kestrel as of 6/3/2024 HPC email
     DEFAULT_POSTPROCESSING_N_PROCS = 52
     DEFAULT_POSTPROCESSING_N_WORKERS = 2
+    # A guess. publish_annual_results has never run on Kestrel, and the only measurement is a
+    # laptop at write_workers: 8, where a 1k-building test took 34-40 minutes an upgrade. Set
+    # kestrel:publication:time once this has been measured at scale.
+    DEFAULT_PUBLICATION_TIME = "4:00:00"
 
     @classmethod
     def validate_output_directory_kestrel(cls, project_file):
@@ -908,6 +984,13 @@ def user_cli(Batch: SlurmBatch, argv: list):
     )
     group.add_argument("--samplingonly", help="Run the sampling only.", action="store_true")
     group.add_argument("--rerun_failed", help="Rerun the failed jobs", action="store_true")
+    group.add_argument(
+        "--publishannualonly",
+        help="Only publish the annual results, useful when postprocessing is already done."
+        " Queues a single-node job, since the publication pipeline does not use dask. Runs"
+        " regardless of the postprocessing:publish_annual_results flag in the yaml.",
+        action="store_true",
+    )
 
     # parse CLI arguments
     args = parser.parse_args(argv)
@@ -928,6 +1011,14 @@ def user_cli(Batch: SlurmBatch, argv: list):
         batch.queue_post_processing(upload_only=args.uploadonly, hipri=args.hipri, continue_upload=args.continue_upload)
         return
 
+    if args.publishannualonly:
+        # Publishing runs whether or not the yaml asks for it, so force the publication checks
+        # validate_project skips in that case. Better to fail here than after the queue wait.
+        Batch.validate_publish_annual_results(project_filename, force=True)
+        batch = Batch(project_filename)
+        batch.queue_publish_annual_results(hipri=args.hipri)
+        return
+
     if args.rerun_failed:
         batch = Batch(project_filename)
         batch.rerun_failed_jobs(hipri=args.hipri)
@@ -942,12 +1033,13 @@ def user_cli(Batch: SlurmBatch, argv: list):
 def main():
     """
     Determines which piece of work is to be run right now, on this process, on
-    this node. There are four types of work that may need to be done:
+    this node. There are five types of work that may need to be done:
 
     - initialization, sampling, and queuing other work (job_array_number == 0)
     - run a batch of simulations (job_array_number > 0)
     - post-process results (job_array_number == 0 and POSTPROCESS)
     - upload results to Athena (job_array_number == 0 and POSTPROCESS and UPLOADONLY)
+    - publish the annual results (job_array_number == 0 and PUBLISHANNUAL)
 
     The context for the work is deinfed by the project_filename (project .yml file),
     which is used to initialize an KestrelBatch object.
@@ -973,11 +1065,17 @@ def main():
     continue_upload = get_bool_env_var("CONTINUE_UPLOAD")
     measures_only = get_bool_env_var("MEASURESONLY")
     sampling_only = get_bool_env_var("SAMPLINGONLY")
+    publish_annual = get_bool_env_var("PUBLISHANNUAL")
     if job_array_number:
         # if job array number is non-zero, run the batch job
         # Simulation should not be scheduled for sampling only
         assert not sampling_only
         batch.run_job_batch(job_array_number)
+    elif publish_annual:
+        logger.debug("Starting annual results publication")
+        # kestrel_publish_annual.sh starts no dask scheduler or workers, because the
+        # publication pipeline is polars and would not use them.
+        batch.process_results(publish_only=True, use_dask_cluster=False)
     elif post_process:
         logger.debug("Starting postprocessing")
         # else, we might be in a post-processing step

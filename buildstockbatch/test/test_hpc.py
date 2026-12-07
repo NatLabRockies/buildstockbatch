@@ -187,6 +187,98 @@ def test_user_cli(basic_residential_project_file, monkeypatch, mocker, hpc_name)
     assert "0" == mock_subprocess.run.call_args[1]["env"]["MEASURESONLY"]
 
 
+def _publication_batch(basic_residential_project_file, monkeypatch, mocker, update_args={}):
+    mocker.patch.object(SlurmBatch, "get_apptainer_image", return_value="/path/to/openstudio.sif")
+    mocker.patch.object(SlurmBatch, "weather_dir", None)
+    project_filename, output_dir = basic_residential_project_file(update_args)
+    monkeypatch.setenv("VIRTUAL_ENV", "something")
+    return KestrelBatch(project_filename), output_dir
+
+
+def test_queue_publish_annual_results_submits_a_single_node_job(basic_residential_project_file, monkeypatch, mocker):
+    """The publication job is one node, not the postprocessing job's head-plus-workers pack."""
+    mock_subprocess = mocker.patch("buildstockbatch.hpc.subprocess")
+    batch, output_dir = _publication_batch(basic_residential_project_file, monkeypatch, mocker)
+    # Publishing reads the parquet an earlier postprocessing run wrote
+    pathlib.Path(output_dir, "results", "parquet").mkdir(parents=True, exist_ok=True)
+
+    batch.queue_publish_annual_results()
+
+    mock_subprocess.run.assert_called_once()
+    args = mock_subprocess.run.call_args[0][0]
+    publish_sh = str((pathlib.Path(__file__).parent / ".." / "kestrel_publish_annual.sh").resolve())
+    assert args[-1] == publish_sh
+    assert "--nodes=1" in args
+    assert "--output=publish_annual.out" in args
+    assert "--account=testaccount" in args
+    assert f"--mem={KestrelBatch.DEFAULT_POSTPROCESSING_NODE_MEMORY_MB}" in args
+    # No dask cluster: no pack-group separator, and no worker-node knobs
+    assert ":" not in args
+    assert not any(arg.startswith("--ntasks") for arg in args)
+    assert mock_subprocess.run.call_args[1]["env"]["OUT_DIR"] == output_dir
+    exported = set(next(a for a in args if a.startswith("--export=")).removeprefix("--export=").split(","))
+    assert {"PROJECTFILE", "OUT_DIR", "MEMORY"}.issubset(exported)
+    # NPROCS sizes the dask workers, of which this job has none
+    assert "NPROCS" not in exported
+
+
+def test_queue_publish_annual_results_honours_the_config(basic_residential_project_file, monkeypatch, mocker):
+    mock_subprocess = mocker.patch("buildstockbatch.hpc.subprocess")
+    batch, output_dir = _publication_batch(
+        basic_residential_project_file,
+        monkeypatch,
+        mocker,
+        {
+            "schema_version": "0.7",
+            "kestrel": {
+                "account": "testaccount",
+                "minutes_per_sim": 1,
+                "sampling": {"time": 20},
+                "publication": {"time": 600, "node_memory_mb": 500000},
+            },
+        },
+    )
+    pathlib.Path(output_dir, "results", "parquet").mkdir(parents=True, exist_ok=True)
+
+    batch.queue_publish_annual_results()
+
+    args = mock_subprocess.run.call_args[0][0]
+    assert "--time=600" in args
+    assert "--mem=500000" in args
+
+
+def test_queue_publish_annual_results_without_postprocessed_results(
+    basic_residential_project_file, monkeypatch, mocker
+):
+    """Publishing has nothing to read until postprocessing has run."""
+    mocker.patch("buildstockbatch.hpc.subprocess")
+    batch, output_dir = _publication_batch(basic_residential_project_file, monkeypatch, mocker)
+    shutil.rmtree(pathlib.Path(output_dir, "results", "parquet"), ignore_errors=True)
+
+    with pytest.raises(FileNotFoundError, match="no annual results to publish"):
+        batch.queue_publish_annual_results()
+
+
+def test_publishannualonly_cli_routes_to_the_publication_job(basic_residential_project_file, mocker):
+    """The flag queues the publication job and not the postprocessing one."""
+    mocker.patch.object(KestrelBatch, "validate_project")
+    mocker.patch.object(KestrelBatch, "weather_dir", None)
+    mocker.patch.object(SlurmBatch, "get_apptainer_image", return_value="/path/to/openstudio.sif")
+    mock_validate_publish = mocker.patch.object(KestrelBatch, "validate_publish_annual_results")
+    mock_queue_publish = mocker.patch.object(KestrelBatch, "queue_publish_annual_results")
+    mock_queue_post = mocker.patch.object(KestrelBatch, "queue_post_processing")
+    mock_queue_sampling = mocker.patch.object(KestrelBatch, "queue_sampling")
+
+    project_filename, _ = basic_residential_project_file()
+    kestrel_cli(["--publishannualonly", project_filename])
+
+    mock_queue_publish.assert_called_once()
+    mock_queue_post.assert_not_called()
+    mock_queue_sampling.assert_not_called()
+    # The publication checks validate_project skips when the config flag is off
+    assert mock_validate_publish.call_args[1]["force"] is True
+
+
 @pytest.mark.parametrize("hpc_name", ["kestrel"])
 def test_qos_high_job_submit(basic_residential_project_file, monkeypatch, mocker, hpc_name):
     mock_subprocess = mocker.patch("buildstockbatch.hpc.subprocess")

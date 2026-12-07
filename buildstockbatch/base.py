@@ -617,10 +617,16 @@ class BuildStockBatchBase(object):
         return True
 
     @staticmethod
-    def validate_publish_annual_results(project_file):
-        """Validate requirements of the annual-results publication pipeline before a run starts."""
+    def validate_publish_annual_results(project_file, force=False):
+        """Validate requirements of the annual-results publication pipeline before a run starts.
+
+        :param force: check even when postprocessing:publish_annual_results is not set. The
+            --publishannualonly CLI flag publishes regardless of that config value, so the
+            checks below have to run for it too; otherwise an unsupported sampler or a missing
+            resstockpostproc is only discovered after the job has queued and started.
+        """
         cfg = get_project_configuration(project_file)
-        if not cfg.get("postprocessing", {}).get("publish_annual_results", False):
+        if not (force or cfg.get("postprocessing", {}).get("publish_annual_results", False)):
             return True
         errors = []
         if cfg.get("baseline", {}).get("skip_sims", False):
@@ -1175,7 +1181,20 @@ class BuildStockBatchBase(object):
     def upload_results(self, *args, **kwargs):
         return postprocessing.upload_results(*args, **kwargs)
 
-    def process_results(self, skip_combine=False, use_dask_cluster=True, continue_upload=False, replace_existing=False):
+    def process_results(
+        self,
+        skip_combine=False,
+        use_dask_cluster=True,
+        continue_upload=False,
+        replace_existing=False,
+        publish_only=False,
+    ):
+        """Run the postprocessing steps that follow the simulations.
+
+        :param publish_only: run only publish_annual_results, against the parquet an earlier
+            postprocessing run already wrote. Nothing is combined, uploaded or removed. The
+            publication pipeline is polars, not dask, so this path wants no dask cluster.
+        """
         if use_dask_cluster:
             self.get_dask_client()  # noqa F841
 
@@ -1194,7 +1213,7 @@ class BuildStockBatchBase(object):
             do_combine = pp_cfg.get("combine_timeseries", True)
 
             fs = self.get_fs()
-            if not skip_combine:
+            if not (skip_combine or publish_only):
                 postprocessing.combine_results(
                     fs, self.results_dir, self.cfg, do_timeseries=do_timeseries and do_combine
                 )
@@ -1202,12 +1221,12 @@ class BuildStockBatchBase(object):
             # Publish the superset of the raw files' ragged columns, which the combine would
             # otherwise have been the only thing to work out. Done whether or not the combine
             # ran, because the consumer of the raw files needs it either way.
-            if do_timeseries and pp_cfg.get("raw_timeseries_s3"):
+            if do_timeseries and pp_cfg.get("raw_timeseries_s3") and not publish_only:
                 ts_fs, ts_dir, _ = timeseries_destination(self.cfg, self.output_dir)
                 postprocessing.combine_timeseries_columns(ts_fs, ts_dir)
 
             aws_conf = self.cfg.get("postprocessing", {}).get("aws", {})
-            if "s3" in aws_conf or "aws" in self.cfg:
+            if ("s3" in aws_conf or "aws" in self.cfg) and not publish_only:
                 s3_bucket, s3_prefix = self.upload_results(
                     aws_conf,
                     self.output_dir,
@@ -1227,12 +1246,21 @@ class BuildStockBatchBase(object):
             # keep_individual_timeseries named a cleanup that nothing ever called, so runs that
             # asked for the per-simulation files to be removed kept them anyway. Under
             # raw_timeseries_s3 there is nothing here to remove: the files went straight to S3.
-            if not pp_cfg.get("raw_timeseries_s3"):
+            if not pp_cfg.get("raw_timeseries_s3") and not publish_only:
                 postprocessing.remove_intermediate_files(
                     fs,
                     self.results_dir,
                     keep_individual_timeseries=pp_cfg.get("keep_individual_timeseries", False),
                 )
+
+            # Publishing reads only the annual parquet the combine wrote and writes outside the
+            # tree upload_results sweeps, so it depends on nothing above and nothing above
+            # depends on it. It goes last so that a failure in this step -- the optional one,
+            # and the one with no measured runtime at production scale -- leaves the uploaded
+            # results and the Athena tables intact, and is cheap to retry on its own with
+            # --publishannualonly.
+            if publish_only or pp_cfg.get("publish_annual_results", False):
+                postprocessing.publish_annual_results(fs, self.results_dir, self.cfg)
         finally:
             if use_dask_cluster:
                 self.cleanup_dask()
