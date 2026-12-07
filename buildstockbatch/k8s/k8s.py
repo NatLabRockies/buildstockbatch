@@ -75,6 +75,8 @@ class K8sBatch(DockerBatchBase):
         self.s3_endpoint_url = s3_cfg["endpoint_url"]
         self.s3_bucket = s3_cfg["bucket"]
         self.s3_prefix = s3_cfg["prefix"].strip("/")
+        if not self.s3_prefix:
+            raise ValidationError("k8s.s3.prefix must not be empty.")
         self.batch_array_size = self.k8s_cfg["batch_array_size"]
 
         k8s_config.load_kube_config(context=self.k8s_cfg["kube_context"])
@@ -404,8 +406,8 @@ class K8sBatch(DockerBatchBase):
         fs = s3fs_for(endpoint_url)
         cfg = json.loads(fs.cat(f"{bucket}/{prefix}/config.json"))
         # Size the local dask cluster to the pod's resources, not the node's.
-        DaskClient(n_workers=cpus, threads_per_worker=1, memory_limit=f"{memory_mib // cpus}MiB")
-        postprocessing.combine_results(fs, results_dir, cfg, do_timeseries=do_timeseries)
+        with DaskClient(n_workers=cpus, threads_per_worker=1, memory_limit=f"{memory_mib // cpus}MiB"):
+            postprocessing.combine_results(fs, results_dir, cfg, do_timeseries=do_timeseries)
 
     def clean(self):
         """Delete the simulation and postprocessing Jobs and their pods. Files in S3 are kept."""

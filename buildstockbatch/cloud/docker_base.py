@@ -539,7 +539,8 @@ class DockerBatchBase(BuildStockBatchBase):
             tar_f.add(buildstock_path / "measures", "measures")
             # Current ResStock measures look for resources/ and <project_directory>/housing_characteristics
             # next to measures/; older ones use lib/. Ship one copy and symlink the lib/ layout to it.
-            hc_arcname = f"{self.cfg['project_directory']}/housing_characteristics"
+            project_dir_rel = self.cfg["project_directory"].strip("/")
+            hc_arcname = f"{project_dir_rel}/housing_characteristics" if project_dir_rel else "housing_characteristics"
             tar_f.add(buildstock_path / "resources", "resources")
             tar_f.add(project_path / "housing_characteristics", hc_arcname)
             for target in ("resources", hc_arcname):

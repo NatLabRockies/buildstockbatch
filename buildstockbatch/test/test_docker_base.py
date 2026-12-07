@@ -111,7 +111,7 @@ def test_run_batch_prep(basic_residential_project_file, mocker):
         extract_dir = tmppath / "extracted"
         with tarfile.open(tmppath / "assets.tar.gz", "r") as tar_f:
             tar_f.extractall(extract_dir)
-        project_dir = dbb.cfg["project_directory"]
+        project_dir = dbb.cfg["project_directory"].strip("/")
         for path in (
             "measures",
             "resources/options_lookup.tsv",
@@ -122,6 +122,28 @@ def test_run_batch_prep(basic_residential_project_file, mocker):
             assert (extract_dir / path).exists(), path
         assert (extract_dir / "lib/resources").is_symlink()
         assert (extract_dir / "lib/housing_characteristics").is_symlink()
+
+
+def test_prep_jobs_strips_slashes_from_project_directory(basic_residential_project_file, mocker, tmp_path):
+    project_filename, _ = basic_residential_project_file()
+    mocker.patch("buildstockbatch.cloud.docker_base.docker.DockerClient")
+    sampler_property_mock = mocker.patch.object(DockerBatchBase, "sampler", new_callable=PropertyMock)
+    sampler_mock = mocker.MagicMock()
+    sampler_property_mock.return_value = sampler_mock
+    sampler_mock.run_sampling = MagicMock(return_value=os.path.join(resources_dir, "buildstock_good.csv"))
+
+    dbb = DockerBatchBase(project_filename)
+    dbb.batch_array_size = 3
+    dbb.cfg["project_directory"] = f"/{dbb.cfg['project_directory']}/"
+
+    dbb._prep_jobs_for_batch(tmp_path)
+
+    with tarfile.open(tmp_path / "assets.tar.gz", "r") as tar_f:
+        names = tar_f.getnames()
+        assert "project_resstock_national/housing_characteristics" in names
+        assert not any("//" in name or name.startswith("/") for name in names)
+        hc_link = tar_f.getmember("lib/housing_characteristics")
+        assert hc_link.linkname == "../project_resstock_national/housing_characteristics"
 
 
 def test_get_weather_files_to_download():

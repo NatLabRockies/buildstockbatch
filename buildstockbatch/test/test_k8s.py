@@ -120,6 +120,15 @@ def test_paths(batch):
     k8s.k8s_config.load_kube_config.assert_called_once_with(context="test-admin@test-cluster")
 
 
+@pytest.mark.parametrize("bad_prefix", ["", "/", "///"])
+def test_empty_s3_prefix_raises(k8s_project, mocker, bad_prefix):
+    mocker.patch("buildstockbatch.cloud.docker_base.docker.DockerClient")
+    mocker.patch.object(k8s.k8s_config, "load_kube_config")
+    mocker.patch.object(k8s.k8s_client, "BatchV1Api")
+    with pytest.raises(ValidationError, match="prefix"):
+        K8sBatch(k8s_project({"s3": {**K8S_CFG["s3"], "prefix": bad_prefix}}))
+
+
 def test_simulation_job_manifest(batch):
     m = batch._job_manifest(
         "bsb-test",
@@ -354,11 +363,18 @@ def test_main_passes_no_credentials_to_pod_dispatch(mocker, monkeypatch):
 
 def test_run_combine_results_sizes_dask_to_pod(memfs, mocker):
     memfs.pipe("b/p/config.json", b'{"a": 1}')
-    dask = mocker.patch.object(k8s, "DaskClient")
-    combine = mocker.patch.object(k8s.postprocessing, "combine_results")
+    events = []
+    client = MagicMock()
+    client.__enter__.side_effect = lambda: events.append("enter")
+    client.__exit__.side_effect = lambda *exc: events.append("exit")
+    dask = mocker.patch.object(k8s, "DaskClient", return_value=client)
+    combine = mocker.patch.object(
+        k8s.postprocessing, "combine_results", side_effect=lambda *a, **kw: events.append("combine")
+    )
     K8sBatch.run_combine_results("b", "p", "https://e", "b/p/results", True, 4, 16384)
     dask.assert_called_once_with(n_workers=4, threads_per_worker=1, memory_limit="4096MiB")
     combine.assert_called_once_with(memfs, "b/p/results", {"a": 1}, do_timeseries=True)
+    assert events == ["enter", "combine", "exit"]
 
 
 def test_push_image_raises_on_error(batch):
