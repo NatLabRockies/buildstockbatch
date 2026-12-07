@@ -207,18 +207,19 @@ class DockerBatchBase(BuildStockBatchBase):
             stage = "buildstockbatch"
 
         # resstockpostproc is not on PyPI; bundle the project's postprocessing/ so publish_annual_results works.
+        # Only for ResStock: ComStock checkouts also have a postprocessing/ (comstockpostproc), which must not
+        # be installed, so ComStock image builds stay exactly as before.
         local_postproc = pathlib.Path(self.buildstock_dir, "postprocessing")
         resstock_src = root_path / "resstock-src"
         resstock_args = []
-        if local_postproc.is_dir():
+        if (local_postproc / "resstockpostproc").is_dir():
             shutil.rmtree(resstock_src, ignore_errors=True)
             shutil.copytree(local_postproc, resstock_src / "postprocessing")
             resstock_args = ["--build-arg", "RESSTOCK_PATH=/buildstock-batch/resstock-src"]
             logger.info(f"Bundling resstockpostproc from {local_postproc}")
         else:
-            logger.warning(
-                f"No postprocessing/ directory in {self.buildstock_dir}; the image will not include "
-                "resstockpostproc and publish_annual_results will fail."
+            logger.info(
+                f"No ResStock postprocessing in {self.buildstock_dir}; the image will not include resstockpostproc."
             )
 
         logger.info(f"Building docker image stage: {stage} from OpenStudio {self.os_version}")

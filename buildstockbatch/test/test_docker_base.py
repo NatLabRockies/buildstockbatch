@@ -342,9 +342,10 @@ def test_build_image_uses_buildx(tmp_path, mocker, returncode):
         assert call.kwargs["log_config"] == {"type": "json-file"}
 
 
-@pytest.mark.parametrize("has_postproc", [True, False])
-def test_build_image_bundles_resstock_postprocessing(tmp_path, mocker, has_postproc):
-    """build_image copies the project's postprocessing/ into the build context and passes RESSTOCK_PATH."""
+@pytest.mark.parametrize("postproc_pkg", ["resstockpostproc", "comstockpostproc", None])
+def test_build_image_bundles_resstock_postprocessing(tmp_path, mocker, postproc_pkg):
+    """build_image bundles a ResStock postprocessing/ and leaves ComStock (or no) postprocessing/ alone."""
+    has_postproc = postproc_pkg == "resstockpostproc"
     root_path = pathlib.Path(docker_base.__file__).parent.parent.parent
     seen_during_build = []
 
@@ -354,8 +355,8 @@ def test_build_image_bundles_resstock_postprocessing(tmp_path, mocker, has_postp
         return MagicMock(returncode=0, stdout="sha256:abc\n")
 
     mocker.patch.object(docker_base.subprocess, "run", side_effect=fake_run)
-    if has_postproc:
-        (tmp_path / "postprocessing").mkdir()
+    if postproc_pkg:
+        (tmp_path / "postprocessing" / postproc_pkg).mkdir(parents=True)
         (tmp_path / "postprocessing" / "pyproject.toml").write_text("")
     dbb = DockerBatchBase.__new__(DockerBatchBase)
     dbb.cfg = {}
@@ -368,6 +369,7 @@ def test_build_image_bundles_resstock_postprocessing(tmp_path, mocker, has_postp
     dbb.build_image("aws")
     cmd = docker_base.subprocess.run.call_args_list[0].args[0]
     assert ("RESSTOCK_PATH=/buildstock-batch/resstock-src" in cmd) == has_postproc
+    # ComStock checkouts also have postprocessing/; bundling it would change (and break) ComStock image builds.
     assert seen_during_build == [has_postproc]
     assert not (root_path / "resstock-src").exists()
 
