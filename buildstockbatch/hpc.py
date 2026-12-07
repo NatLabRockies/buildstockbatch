@@ -714,6 +714,14 @@ class SlurmBatch(BuildStockBatchBase):
         of worker nodes would sit idle for the whole run. This is one node, sized for a single
         process that holds the simulation outputs resident and assembles one geography at a
         time.
+
+        It also asks for no local scratch and names no partition. The other jobs take
+        --partition=nvme and --tmp because dask workers spill to $LOCAL_SCRATCH, and only 256
+        Kestrel nodes have those drives; the publication pipeline reads and writes Lustre or S3
+        and never touches local disk, so holding one of them back would be waste. Leaving the
+        partition unset lets Slurm route on the walltime and memory asked for, which also means
+        a node_memory_mb larger than a standard node finds a bigmem one by itself, and that a
+        long publication is not capped by the nvme partition's limit.
         """
         hpc_cfg = self.cfg[self.HPC_NAME]
         account = hpc_cfg["account"]
@@ -747,9 +755,7 @@ class SlurmBatch(BuildStockBatchBase):
 
         args = [
             "sbatch",
-            "--tmp=1000000",
             "--account={}".format(account),
-            "--partition=nvme",
             "--time={}".format(walltime),
             "--mem={}".format(memory),
             "--nodes=1",

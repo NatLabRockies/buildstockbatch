@@ -215,6 +215,10 @@ def test_queue_publish_annual_results_submits_a_single_node_job(basic_residentia
     # No dask cluster: no pack-group separator, and no worker-node knobs
     assert ":" not in args
     assert not any(arg.startswith("--ntasks") for arg in args)
+    # Nothing here spills to local disk, so it must not hold back one of the 256 nvme nodes.
+    # Naming no partition also lets slurm route on the walltime and memory asked for.
+    assert not any(arg.startswith("--tmp") for arg in args)
+    assert not any(arg.startswith("--partition") for arg in args)
     assert mock_subprocess.run.call_args[1]["env"]["OUT_DIR"] == output_dir
     exported = set(next(a for a in args if a.startswith("--export=")).removeprefix("--export=").split(","))
     assert {"PROJECTFILE", "OUT_DIR", "MEMORY"}.issubset(exported)

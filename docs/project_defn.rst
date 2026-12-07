@@ -190,7 +190,9 @@ the Kestrel supercomputer.
    submits. There is no ``n_workers`` or ``n_procs`` here: the publication
    pipeline is a single polars process, not a dask cluster, so this is always a
    one-node job. Its throughput knob is
-   ``postprocessing.publication.write_workers``.
+   ``postprocessing.publication.write_workers``. The job requests no local
+   scratch and names no partition, since it reads and writes Lustre or S3 and
+   never uses local disk; slurm routes it on the time and memory below.
 
     *  ``time``: Maximum time in minutes to allocate to the publication job.
        The default is 4 hours. Publishing has not yet been measured at
@@ -199,6 +201,8 @@ the Kestrel supercomputer.
        The default is 246000, a standard node. The pipeline holds the
        simulation outputs resident (a few GB) and assembles one geography at a
        time, the largest of which is around 10 GB, times ``write_workers``.
+       Asking for more than a standard node holds will land the job on a
+       bigmem node, since no partition is named.
 
 .. _aws-config:
 

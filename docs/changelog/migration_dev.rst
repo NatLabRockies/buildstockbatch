@@ -90,6 +90,13 @@ in it at all, so the postprocessing job's scheduler and its ``n_workers`` worker
 idle for the whole of the publish. Size the new job with ``kestrel:publication:time`` and
 ``kestrel:publication:node_memory_mb``.
 
+Unlike the other jobs it asks for no local scratch and names no partition. ``--partition=nvme``
+and ``--tmp`` are there for dask workers spilling to ``$LOCAL_SCRATCH``, and only 256 Kestrel
+nodes carry those drives; the publication pipeline reads and writes Lustre or S3 and never
+touches local disk. Leaving the partition unset also lets slurm route on the walltime and
+memory requested, so a ``node_memory_mb`` larger than a standard node finds a bigmem node, and
+a long publication is not capped by the nvme partition's limit.
+
 .. code-block:: bash
 
     # once postprocessing has finished
