@@ -636,7 +636,7 @@ class SlurmBatch(BuildStockBatchBase):
         # Throw an error if the files already exist.
 
         if not (upload_only or continue_upload):
-            for subdir in ("parquet", "results_csvs"):
+            for subdir in ("parquet", "annual_staging"):
                 subdirpath = pathlib.Path(self.output_dir, "results", subdir)
                 if subdirpath.exists():
                     raise FileExistsError(
@@ -787,7 +787,6 @@ class SlurmBatch(BuildStockBatchBase):
 
         # Clear out postprocessed data so we can start from a clean slate
         dirs_to_delete = [
-            results_path / "results_csvs",
             results_path / "parquet",
             results_path / "annual_staging",
         ]

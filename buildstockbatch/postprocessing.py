@@ -21,7 +21,6 @@ import dask.dataframe as dd
 from fsspec.implementations.local import LocalFileSystem
 from functools import partial
 import gzip
-import io
 import json
 import logging
 import math
@@ -57,10 +56,6 @@ MAX_REPLACE_FILES = 9999  # maximum number of files to replace in s3 when using 
 # 1. It is inefficient
 # 2. It is easy to make mistakes and wipe out a significant run
 MAX_STR_LEN = 100000  # some strings such as eplusout_err and step_errors can be very long, truncate to this length
-# Rows per task when writing results_upXX.csv.gz (see write_dataframe_as_gzipped_csv). Small enough
-# that a modest run still spreads across the cluster, large enough that the per-task overhead and
-# the extra gzip member header stay in the noise.
-CSV_CHUNK_ROWS = 10000
 
 # Maps buildstockbatch sampler types to the sampler_type expected by resstockpostproc's
 # publication pipeline (how weights are allocated to geographies).
@@ -214,38 +209,6 @@ def write_dataframe_as_parquet(df, fs, filename, schema=None):
     tbl = pa.Table.from_pandas(df, schema=schema, preserve_index=False)
     with fs.open(filename, "wb") as f:
         parquet.write_table(tbl, f)
-
-
-def _csv_chunk_as_gzip_member(df, write_header):
-    """Format a slice of rows as CSV and return it as a self-contained gzip stream."""
-    buf = io.BytesIO()
-    with gzip.open(buf, "wt", encoding="utf-8") as gf:
-        df.to_csv(gf, index=True, header=write_header, lineterminator="\n")
-    return buf.getvalue()
-
-
-def write_dataframe_as_gzipped_csv(df, fs, filename, chunk_rows=CSV_CHUNK_ROWS):
-    """Write df out as a gzipped CSV, formatting and compressing the row slices in parallel.
-
-    ``df.to_csv(gzip_file)`` is single-threaded Python formatting, and on an annual results frame
-    that is thousands of columns wide it runs at ~17 ms a row however many nodes the cluster has.
-    One upgrade of a million dwelling units is close to five hours of it.
-
-    Rows are independent of each other, and concatenated gzip streams are themselves a valid gzip
-    file (RFC 1952, section 2.2), so each slice can be formatted and compressed on a different
-    worker and the members written out one after another. Readers -- pandas, zlib, gzip(1) --
-    decompress the result transparently as a single file.
-    """
-    offsets = list(range(0, len(df), chunk_rows)) or [0]
-    members = dask.compute(
-        *[
-            dask.delayed(_csv_chunk_as_gzip_member)(df.iloc[offset : offset + chunk_rows], offset == 0)
-            for offset in offsets
-        ]
-    )
-    with fs.open(filename, "wb") as f:
-        for member in members:
-            f.write(member)
 
 
 def clean_up_results_df(df, cfg, keep_upgrade_id=False):
@@ -476,16 +439,10 @@ def combine_results(fs, results_dir, cfg, do_timeseries=True):
     """
     sim_output_dir = f"{results_dir}/simulation_output"
     ts_in_dir = f"{sim_output_dir}/timeseries"
-    results_csvs_dir = f"{results_dir}/results_csvs"
     parquet_dir = f"{results_dir}/parquet"
     ts_dir = f"{results_dir}/parquet/timeseries"
     staging_dir = f"{results_dir}/annual_staging"
-    write_results_csvs = cfg.get("postprocessing", {}).get("write_results_csvs", True)
     dirs = [parquet_dir]
-    if write_results_csvs:
-        dirs.append(results_csvs_dir)
-    else:
-        logger.info("write_results_csvs is false, so no results_upXX.csv.gz will be written.")
     if do_timeseries:
         dirs.append(ts_dir)
 
@@ -629,12 +586,6 @@ def combine_results(fs, results_dir, cfg, do_timeseries=True):
                     logger.info(f"The types for {unresolved} columns couldn't be determined.")
                 else:
                     logger.info("All columns were successfully assigned a datatype based on other upgrades.")
-        # Write CSV
-        if write_results_csvs:
-            csv_filename = f"{results_csvs_dir}/results_up{upgrade_id:02d}.csv.gz"
-            logger.info(f"Writing {csv_filename}")
-            write_dataframe_as_gzipped_csv(df, fs, csv_filename)
-
         # Write Parquet
         if upgrade_id == 0:
             results_parquet_dir = f"{parquet_dir}/baseline"

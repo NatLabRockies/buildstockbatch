@@ -47,13 +47,9 @@ Added the ``publish_annual_results`` configuration option to the postprocessing 
 
 Added the ``raw_timeseries_s3`` and ``combine_timeseries`` configuration options to the postprocessing section in project yaml. With ``raw_timeseries_s3: true`` each simulation writes its timeseries parquet straight to S3 under ``timeseries_raw/upXX/``, so nothing lands on the cluster filesystem. With ``combine_timeseries: false`` those per-simulation files are not combined into the partitioned group files. Both default to the previous behaviour (``false`` and ``true`` respectively).
 
-Added the ``write_results_csvs`` configuration option to the postprocessing section in project yaml. Set it to ``false`` to skip ``results_csvs/results_upXX.csv.gz``, which duplicates the annual parquet. Default is ``true``.
+Annual postprocessing
+=====================
 
-Annual postprocessing performance
-=================================
+**The ``results_csvs`` directory is no longer written.** ``results_upXX.csv.gz`` held exactly the same rows as ``parquet/baseline/results_up00.parquet`` and ``parquet/upgrades/upgrade=X/results_upXX.parquet``, which is what Athena and the downstream tooling read. Writing it was also the most expensive thing left in annual postprocessing: ``df.to_csv`` into a gzip stream is single-threaded Python formatting over several thousand columns a row, measured at roughly 17 ms a row, so a million dwelling units came to about four and a half hours per upgrade and no amount of hardware improved on it. Anything that read the CSVs should read the parquet instead.
 
-Two changes to ``combine_results``, neither of which changes its output:
-
-* The annual results are now staged once as parquet partitioned by upgrade, and each upgrade is read back from its own partition. Previously each upgrade asked dask for ``results_df.groupby("upgrade").get_group(upgrade_id)``, and every one of those re-read every ``results_job*.json.gz`` from scratch: one full pass over the whole run per upgrade, so the cost grew with the square of the number of upgrades. The staged copy is written to an ``annual_staging`` directory beside ``parquet`` and deleted once the loop finishes.
-
-* ``results_upXX.csv.gz`` is now formatted and compressed in parallel across the cluster, in slices of 10,000 rows whose gzip streams are concatenated into a single file. ``df.to_csv`` into a gzip stream is single-threaded Python formatting that runs at roughly 17 ms a row on a wide annual results frame, and no amount of hardware improved on it.
+The annual results are now also staged once as parquet partitioned by upgrade, and each upgrade is read back from its own partition. Previously each upgrade asked dask for ``results_df.groupby("upgrade").get_group(upgrade_id)``, and every one of those re-read every ``results_job*.json.gz`` from scratch: one full pass over the whole run per upgrade, so the cost grew with the square of the number of upgrades. The staged copy is written to an ``annual_staging`` directory beside ``parquet`` and deleted once the loop finishes.

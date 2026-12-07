@@ -402,7 +402,7 @@ def test_run_building_error_caught(mocker, basic_residential_project_file):
 
 def test_rerun_failed_jobs(mocker, basic_residential_project_file):
     project_filename, results_dir = basic_residential_project_file()
-    os.makedirs(os.path.join(results_dir, "results_csvs"))
+    os.makedirs(os.path.join(results_dir, "annual_staging"))
     os.makedirs(os.path.join(results_dir, "parquet"))
     mocker.patch.object(KestrelBatch, "weather_dir", None)
     mocker.patch.object(KestrelBatch, "results_dir", results_dir)
@@ -440,7 +440,7 @@ def test_rerun_failed_jobs(mocker, basic_residential_project_file):
     queue_jobs_mocker.reset_mock()
     queue_post_processing_mocker.assert_called_once_with([42], hipri=False)
     queue_post_processing_mocker.reset_mock()
-    assert not os.path.exists(os.path.join(results_dir, "results_csvs"))
+    assert not os.path.exists(os.path.join(results_dir, "annual_staging"))
     assert not os.path.exists(os.path.join(results_dir, "parquet"))
 
     for job_id in range(1, 6):

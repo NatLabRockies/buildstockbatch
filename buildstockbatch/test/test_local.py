@@ -105,7 +105,8 @@ def test_resstock_local_batch(project_filename):
             for col in tsdf.columns:
                 assert tsdf[col].dtype == "timestamp[s][pyarrow]"
 
-        assert (out_path / "results_csvs" / f"results_up{upgrade_id:02d}.csv.gz").exists()
+        if upgrade_id == 0:
+            assert (out_path / "parquet" / "baseline" / "results_up00.parquet").exists()
         if upgrade_id >= 1:
             upg_pq = out_path / "parquet" / "upgrades" / f"upgrade={upgrade_id}" / f"results_up{upgrade_id:02d}.parquet"
             assert upg_pq.exists()

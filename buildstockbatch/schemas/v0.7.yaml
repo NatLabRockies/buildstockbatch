@@ -160,9 +160,6 @@ postprocessing-spec:
   # Combine the per-simulation timeseries into State/County group files. Defaults to true.
   # Set false when the consumer reads the raw per-building files instead.
   combine_timeseries: bool(required=False)
-  # Write results_csvs/results_upXX.csv.gz alongside the annual parquet. Defaults to true. The
-  # parquet holds the same rows, so set this false on large runs to skip the CSV formatting.
-  write_results_csvs: bool(required=False)
   publish_annual_results: bool(required=False)  # Polish the results further for publication
   publication: include('publication-spec', required=False)  # Options for publish_annual_results
 

@@ -402,11 +402,6 @@ The configuration options for postprocessing and AWS upload are:
       partitioned group files under ``parquet/timeseries``. Set it to ``false`` when the consumer
       reads the per-building files instead. Default is ``true``.
 
-    * ``write_results_csvs``: (optional, bool) Write ``results_csvs/results_upXX.csv.gz`` alongside
-      the annual parquet. The parquet holds the same rows, so on a large run this is a redundant
-      copy that costs real wall time to format: a million dwelling units is several hours per
-      upgrade. Set it to ``false`` to skip it. Default is ``true``.
-
     * ``publish_annual_results``: (optional, bool) When set to ``true``, additional processed annual results will be generated
       in both CSV and Parquet formats. For residential projects, this functionality uses the ``resstockpostproc`` module's
       publishing functions to transform the data. The processed results are stored in a ``results_csvs_pub`` directory and
