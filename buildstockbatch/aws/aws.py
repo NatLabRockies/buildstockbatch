@@ -998,7 +998,7 @@ class AwsBatch(docker_base.DockerBatchBase):
 
     @property
     def docker_image(self):
-        return "nrel/buildstockbatch"
+        return "nrel/buildstockbatch-crop"
 
     @property
     def results_dir(self):
