@@ -3,6 +3,7 @@ import gzip
 import json
 import logging
 import os
+import pandas as pd
 import pathlib
 import re
 import pytest
@@ -365,3 +366,82 @@ def test_upload_does_not_see_the_raw_timeseries_as_a_previous_upload(basic_resid
     )
     mock_bucket.delete_objects.assert_not_called()
     objects_filter.delete.assert_not_called()
+
+
+def _sample_results_frame(nrows):
+    return pd.DataFrame(
+        {
+            "building_id": range(1, nrows + 1),
+            "completed_status": ["Success"] * nrows,
+            "report_simulation_output.energy_use_total_m_btu": [i / 3 for i in range(nrows)],
+            "build_existing_model.city": [f'City {i}, "ST"' for i in range(nrows)],
+            "step_failures": [None] * nrows,
+        }
+    ).set_index("building_id")
+
+
+def test_write_dataframe_as_gzipped_csv_matches_a_single_pass(tmp_path):
+    """Writing the row slices separately gives byte-for-byte what one pandas call gives."""
+    fs = LocalFileSystem()
+    df = _sample_results_frame(25)
+
+    chunked = tmp_path / "chunked.csv.gz"
+    one_pass = tmp_path / "one_pass.csv.gz"
+    postprocessing.write_dataframe_as_gzipped_csv(df, fs, str(chunked), chunk_rows=7)
+    with gzip.open(one_pass, "wt", encoding="utf-8") as f:
+        df.to_csv(f, index=True, lineterminator="\n")
+
+    # Several gzip members, concatenated, but one gzip file as far as any reader is concerned
+    assert chunked.read_bytes().count(b"\x1f\x8b") >= 4
+    assert gzip.decompress(chunked.read_bytes()) == gzip.decompress(one_pass.read_bytes())
+    assert read_csv(str(chunked))["building_id"].tolist() == list(range(1, 26))
+
+
+def test_write_dataframe_as_gzipped_csv_empty_frame(tmp_path):
+    """An upgrade with no rows still gets a header-only file, as it did before."""
+    fs = LocalFileSystem()
+    df = _sample_results_frame(0)
+
+    filename = tmp_path / "empty.csv.gz"
+    postprocessing.write_dataframe_as_gzipped_csv(df, fs, str(filename), chunk_rows=7)
+
+    assert gzip.decompress(filename.read_bytes()).splitlines() == [
+        b"building_id,completed_status,"
+        b"report_simulation_output.energy_use_total_m_btu,"
+        b"build_existing_model.city,step_failures"
+    ]
+
+
+def test_write_results_csvs_false(basic_residential_project_file, mocker):
+    """The annual parquet is written as usual, the redundant CSVs are not, and no staging is left."""
+    project_filename, results_dir = basic_residential_project_file(
+        {"schema_version": "0.7", "postprocessing": {"write_results_csvs": False}}
+    )
+
+    mocker.patch.object(BuildStockBatchBase, "weather_dir", None)
+    mocker.patch.object(BuildStockBatchBase, "get_dask_client")
+    mocker.patch.object(BuildStockBatchBase, "results_dir", results_dir)
+    bsb = BuildStockBatchBase(project_filename)
+    bsb.process_results()
+
+    results_path = pathlib.Path(results_dir)
+    assert not (results_path / "results_csvs").exists()
+    assert (results_path / "parquet" / "baseline" / "results_up00.parquet").exists()
+    assert (results_path / "parquet" / "upgrades" / "upgrade=1" / "results_up01.parquet").exists()
+    assert not (results_path / "annual_staging").exists()
+
+
+def test_annual_staging_is_removed(basic_residential_project_file, mocker):
+    """The parquet staged to split the results by upgrade does not survive postprocessing."""
+    project_filename, results_dir = basic_residential_project_file()
+
+    mocker.patch.object(BuildStockBatchBase, "weather_dir", None)
+    mocker.patch.object(BuildStockBatchBase, "get_dask_client")
+    mocker.patch.object(BuildStockBatchBase, "results_dir", results_dir)
+    bsb = BuildStockBatchBase(project_filename)
+    bsb.process_results()
+
+    results_path = pathlib.Path(results_dir)
+    assert not (results_path / "annual_staging").exists()
+    assert (results_path / "results_csvs" / "results_up00.csv.gz").exists()
+    assert (results_path / "results_csvs" / "results_up01.csv.gz").exists()

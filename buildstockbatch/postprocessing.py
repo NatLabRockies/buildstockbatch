@@ -21,6 +21,7 @@ import dask.dataframe as dd
 from fsspec.implementations.local import LocalFileSystem
 from functools import partial
 import gzip
+import io
 import json
 import logging
 import math
@@ -56,6 +57,10 @@ MAX_REPLACE_FILES = 9999  # maximum number of files to replace in s3 when using 
 # 1. It is inefficient
 # 2. It is easy to make mistakes and wipe out a significant run
 MAX_STR_LEN = 100000  # some strings such as eplusout_err and step_errors can be very long, truncate to this length
+# Rows per task when writing results_upXX.csv.gz (see write_dataframe_as_gzipped_csv). Small enough
+# that a modest run still spreads across the cluster, large enough that the per-task overhead and
+# the extra gzip member header stay in the noise.
+CSV_CHUNK_ROWS = 10000
 
 # Maps buildstockbatch sampler types to the sampler_type expected by resstockpostproc's
 # publication pipeline (how weights are allocated to geographies).
@@ -209,6 +214,38 @@ def write_dataframe_as_parquet(df, fs, filename, schema=None):
     tbl = pa.Table.from_pandas(df, schema=schema, preserve_index=False)
     with fs.open(filename, "wb") as f:
         parquet.write_table(tbl, f)
+
+
+def _csv_chunk_as_gzip_member(df, write_header):
+    """Format a slice of rows as CSV and return it as a self-contained gzip stream."""
+    buf = io.BytesIO()
+    with gzip.open(buf, "wt", encoding="utf-8") as gf:
+        df.to_csv(gf, index=True, header=write_header, lineterminator="\n")
+    return buf.getvalue()
+
+
+def write_dataframe_as_gzipped_csv(df, fs, filename, chunk_rows=CSV_CHUNK_ROWS):
+    """Write df out as a gzipped CSV, formatting and compressing the row slices in parallel.
+
+    ``df.to_csv(gzip_file)`` is single-threaded Python formatting, and on an annual results frame
+    that is thousands of columns wide it runs at ~17 ms a row however many nodes the cluster has.
+    One upgrade of a million dwelling units is close to five hours of it.
+
+    Rows are independent of each other, and concatenated gzip streams are themselves a valid gzip
+    file (RFC 1952, section 2.2), so each slice can be formatted and compressed on a different
+    worker and the members written out one after another. Readers -- pandas, zlib, gzip(1) --
+    decompress the result transparently as a single file.
+    """
+    offsets = list(range(0, len(df), chunk_rows)) or [0]
+    members = dask.compute(
+        *[
+            dask.delayed(_csv_chunk_as_gzip_member)(df.iloc[offset : offset + chunk_rows], offset == 0)
+            for offset in offsets
+        ]
+    )
+    with fs.open(filename, "wb") as f:
+        for member in members:
+            f.write(member)
 
 
 def clean_up_results_df(df, cfg, keep_upgrade_id=False):
@@ -442,7 +479,13 @@ def combine_results(fs, results_dir, cfg, do_timeseries=True):
     results_csvs_dir = f"{results_dir}/results_csvs"
     parquet_dir = f"{results_dir}/parquet"
     ts_dir = f"{results_dir}/parquet/timeseries"
-    dirs = [results_csvs_dir, parquet_dir]
+    staging_dir = f"{results_dir}/annual_staging"
+    write_results_csvs = cfg.get("postprocessing", {}).get("write_results_csvs", True)
+    dirs = [parquet_dir]
+    if write_results_csvs:
+        dirs.append(results_csvs_dir)
+    else:
+        logger.info("write_results_csvs is false, so no results_upXX.csv.gz will be written.")
     if do_timeseries:
         dirs.append(ts_dir)
 
@@ -465,6 +508,9 @@ def combine_results(fs, results_dir, cfg, do_timeseries=True):
     )
     logger.info(f"Got {len(all_schema_dict)} columns")
     all_results_cols = list(all_schema_dict.keys())
+    # Keep the pre-camelcase copy: it is the schema of the results as they come out of the
+    # json.gz, which is what the staged parquet below is written with.
+    raw_schema_dict = dict(all_schema_dict)
     all_schema_dict = {to_camelcase(key): value for key, value in all_schema_dict.items()}
     logger.info(f"Got this schema: {all_schema_dict}\n")
     delayed_results_dfs = [
@@ -499,7 +545,6 @@ def combine_results(fs, results_dir, cfg, do_timeseries=True):
     else:
         logger.warning("There are no timeseries files for any upgrades.")
 
-    results_df_groups = results_df.groupby("upgrade")
     upgrade_list = get_upgrade_list(cfg)
     partition_columns = cfg.get("postprocessing", {}).get("partition_columns", [])
     partition_columns = [c.lower() for c in partition_columns]
@@ -512,9 +557,51 @@ def combine_results(fs, results_dir, cfg, do_timeseries=True):
 
     logger.info(f"Will postprocess the following upgrades {upgrade_list}")
 
+    # Stage the annual results as parquet, partitioned by upgrade.
+    #
+    # Each results_job*.json.gz holds rows for every upgrade, so there is no way to read one
+    # upgrade without reading the lot. The loop below used to ask dask for
+    # results_df.groupby("upgrade").get_group(upgrade_id), and every one of those computes re-read
+    # every json.gz from scratch: one full pass over the whole run per upgrade, which is quadratic
+    # in the number of upgrades. Writing the results out once as parquet partitioned by upgrade
+    # turns that into a single pass plus a cheap columnar read per upgrade. The staged copy is
+    # deleted once the loop finishes.
+    #
+    # dask infers the schema from the first job file, so a column that happens to be empty there
+    # arrives as pyarrow null and then refuses the rows of every other file. Those columns -- and
+    # only those -- are overridden with the type the merged results_job schema found for them.
+    # "upgrade" is left out because partition_on consumes it.
+    staging_schema = {}
+    for field in pa.Schema.from_pandas(results_df._meta):
+        merged_type = raw_schema_dict.get(field.name, pa.null())
+        if field.name != "upgrade" and field.type == pa.null() and merged_type != pa.null():
+            staging_schema[field.name] = merged_type
+    if staging_schema:
+        logger.info(f"Overriding the staged schema for {len(staging_schema)} column(s) empty in the first job file")
+    if fs.exists(staging_dir):
+        logger.info(f"Removing a staged copy left behind by an earlier run: {staging_dir}")
+        fs.rm(staging_dir, recursive=True)
+    logger.info(f"Staging the annual results by upgrade in {staging_dir}")
+    results_df.to_parquet(
+        staging_dir,
+        engine="pyarrow",
+        partition_on=["upgrade"],
+        write_index=False,
+        write_metadata_file=False,
+        schema=staging_schema or "infer",
+        filesystem=fs,
+    )
+    logger.info("Finished staging the annual results")
+
     for upgrade_id in upgrade_list:
         logger.info(f"Processing upgrade {upgrade_id}. ")
-        df = dask.compute(results_df_groups.get_group(upgrade_id))[0]
+        upgrade_staging_dir = f"{staging_dir}/upgrade={upgrade_id}"
+        if not fs.exists(upgrade_staging_dir):
+            logger.warning(f"There are no annual results for upgrade {upgrade_id}. Skipping it.")
+            continue
+        df = dd.read_parquet(upgrade_staging_dir, filesystem=fs, dtype_backend="pyarrow").compute()
+        # partition_on moved "upgrade" into the directory name; the code below still wants it.
+        df["upgrade"] = upgrade_id
         logger.info(f"Obtained results_df for {upgrade_id} with {len(df)} datapoints. ")
         df.rename(columns=to_camelcase, inplace=True)
         df = clean_up_results_df(df, cfg, keep_upgrade_id=True)
@@ -543,11 +630,10 @@ def combine_results(fs, results_dir, cfg, do_timeseries=True):
                 else:
                     logger.info("All columns were successfully assigned a datatype based on other upgrades.")
         # Write CSV
-        csv_filename = f"{results_csvs_dir}/results_up{upgrade_id:02d}.csv.gz"
-        logger.info(f"Writing {csv_filename}")
-        with fs.open(csv_filename, "wb") as f:
-            with gzip.open(f, "wt", encoding="utf-8") as gf:
-                df.to_csv(gf, index=True, lineterminator="\n")
+        if write_results_csvs:
+            csv_filename = f"{results_csvs_dir}/results_up{upgrade_id:02d}.csv.gz"
+            logger.info(f"Writing {csv_filename}")
+            write_dataframe_as_gzipped_csv(df, fs, csv_filename)
 
         # Write Parquet
         if upgrade_id == 0:
@@ -643,6 +729,9 @@ def combine_results(fs, results_dir, cfg, do_timeseries=True):
 
             logger.info(f"Finished combining and saving timeseries for upgrade{upgrade_id}.")
     logger.info("All aggregation completed. ")
+    if fs.exists(staging_dir):
+        logger.info(f"Removing the staged annual results in {staging_dir}")
+        fs.rm(staging_dir, recursive=True)
     if do_timeseries:
         logger.info("Writing timeseries metadata files")
         write_metadata_files(fs, ts_dir, partition_columns)

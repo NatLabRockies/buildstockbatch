@@ -786,7 +786,11 @@ class SlurmBatch(BuildStockBatchBase):
                 (results_path / "simulation_output" / filename).unlink(missing_ok=True)
 
         # Clear out postprocessed data so we can start from a clean slate
-        dirs_to_delete = [results_path / "results_csvs", results_path / "parquet"]
+        dirs_to_delete = [
+            results_path / "results_csvs",
+            results_path / "parquet",
+            results_path / "annual_staging",
+        ]
         for x in dirs_to_delete:
             if x.exists():
                 shutil.rmtree(x)

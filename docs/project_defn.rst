@@ -393,6 +393,20 @@ The configuration options for postprocessing and AWS upload are:
       must match the parameters found in options_lookup.tsv. This allows for efficient athena queries. Only recommended
       for moderate or large sized runs (ndatapoints > 10K)
 
+    * ``raw_timeseries_s3``: (optional, bool) Write each simulation's timeseries parquet straight
+      to S3 instead of into the results directory, under ``timeseries_raw/upXX/`` beneath the
+      ``postprocessing.aws.s3`` bucket and prefix. Nothing then lands on the cluster filesystem,
+      which also makes ``keep_individual_timeseries`` moot. Default is ``false``.
+
+    * ``combine_timeseries``: (optional, bool) Combine the per-simulation timeseries into the
+      partitioned group files under ``parquet/timeseries``. Set it to ``false`` when the consumer
+      reads the per-building files instead. Default is ``true``.
+
+    * ``write_results_csvs``: (optional, bool) Write ``results_csvs/results_upXX.csv.gz`` alongside
+      the annual parquet. The parquet holds the same rows, so on a large run this is a redundant
+      copy that costs real wall time to format: a million dwelling units is several hours per
+      upgrade. Set it to ``false`` to skip it. Default is ``true``.
+
     * ``publish_annual_results``: (optional, bool) When set to ``true``, additional processed annual results will be generated
       in both CSV and Parquet formats. For residential projects, this functionality uses the ``resstockpostproc`` module's
       publishing functions to transform the data. The processed results are stored in a ``results_csvs_pub`` directory and
