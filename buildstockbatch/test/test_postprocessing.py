@@ -3,9 +3,11 @@ import gzip
 import json
 import logging
 import os
+import pandas as pd
 import pathlib
-import re
+import pyarrow as pa
 import pytest
+import re
 import shutil
 import sys
 from unittest.mock import patch, MagicMock
@@ -263,3 +265,23 @@ def test_replace_existing(basic_residential_project_file, mocker, scenario):
         else:
             # Assert that the mock S3's rm method was not called
             mock_bucket.objects.filter.return_value.delete.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "cfg,upgrade_ids,expected",
+    [
+        ({}, [0], [""]),
+        ({"upgrades": [{}]}, [0, 1], ["", ""]),
+        ({"upgrades": [{}, {"reference_scenario": "Baseline"}]}, [0, 1, 2], ["", "", "Baseline"]),
+    ],
+)
+def test_clean_up_results_df_reference_scenario_arrow_upgrade(cfg, upgrade_ids, expected):
+    df = pd.DataFrame(
+        {
+            "building_id": pd.Series(range(1, len(upgrade_ids) + 1), dtype=pd.ArrowDtype(pa.int64())),
+            "upgrade": pd.Series(upgrade_ids, dtype=pd.ArrowDtype(pa.int64())),
+        }
+    )
+    cleaned = postprocessing.clean_up_results_df(df, cfg)
+    assert cleaned["apply_upgrade.reference_scenario"].tolist() == expected
+    assert pd.api.types.is_string_dtype(cleaned["apply_upgrade.reference_scenario"])
