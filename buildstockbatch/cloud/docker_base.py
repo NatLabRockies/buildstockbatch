@@ -539,12 +539,18 @@ class DockerBatchBase(BuildStockBatchBase):
             tar_f.add(buildstock_path / "measures", "measures")
             # Current ResStock measures look for resources/ and <project_directory>/housing_characteristics
             # next to measures/; older ones use lib/. Ship one copy and symlink the lib/ layout to it.
+            # Skip any symlink whose path would collide with a real directory already shipped (for example
+            # project_directory="lib" already places housing_characteristics under lib/, so a
+            # lib/housing_characteristics symlink would be self-referencing).
             project_dir_rel = self.cfg["project_directory"].strip("/")
             hc_arcname = f"{project_dir_rel}/housing_characteristics" if project_dir_rel else "housing_characteristics"
             tar_f.add(buildstock_path / "resources", "resources")
             tar_f.add(project_path / "housing_characteristics", hc_arcname)
             for target in ("resources", hc_arcname):
-                link = tarfile.TarInfo(f"lib/{pathlib.PurePosixPath(target).name}")
+                link_path = f"lib/{pathlib.PurePosixPath(target).name}"
+                if link_path == "resources" or link_path == hc_arcname:
+                    continue
+                link = tarfile.TarInfo(link_path)
                 link.type = tarfile.SYMTYPE
                 link.linkname = f"../{target}"
                 tar_f.addfile(link)

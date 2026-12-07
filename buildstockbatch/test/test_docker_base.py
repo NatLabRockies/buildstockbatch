@@ -146,6 +146,45 @@ def test_prep_jobs_strips_slashes_from_project_directory(basic_residential_proje
         assert hc_link.linkname == "../project_resstock_national/housing_characteristics"
 
 
+def test_prep_jobs_lib_project_directory_skips_self_referencing_symlink(
+    basic_residential_project_file, mocker, tmp_path
+):
+    """When project_directory is "lib", the archive already ships
+    lib/housing_characteristics as a real directory, so no self-referencing
+    symlink is created for it. The lib/resources compatibility symlink is kept."""
+    project_filename, _ = basic_residential_project_file()
+    mocker.patch("buildstockbatch.cloud.docker_base.docker.DockerClient")
+    sampler_property_mock = mocker.patch.object(DockerBatchBase, "sampler", new_callable=PropertyMock)
+    sampler_mock = mocker.MagicMock()
+    sampler_property_mock.return_value = sampler_mock
+    sampler_mock.run_sampling = MagicMock(return_value=os.path.join(resources_dir, "buildstock_good.csv"))
+
+    dbb = DockerBatchBase(project_filename)
+    dbb.batch_array_size = 3
+    # Override to "lib": self.project_dir still points at project_resstock_national
+    # (created by the fixture), but hc_arcname becomes "lib/housing_characteristics",
+    # so the archive already places housing_characteristics under lib/.
+    dbb.cfg["project_directory"] = "lib"
+
+    dbb._prep_jobs_for_batch(tmp_path)
+
+    with tarfile.open(tmp_path / "assets.tar.gz", "r") as tar_f:
+        names = tar_f.getnames()
+        assert "lib/housing_characteristics" in names
+        assert "lib/resources" in names
+        # lib/housing_characteristics is a real directory, not a symlink
+        hc_member = tar_f.getmember("lib/housing_characteristics")
+        assert hc_member.type == tarfile.DIRTYPE
+        # No symlink entry at lib/housing_characteristics
+        symlink_entries = [
+            m.name for m in tar_f.getmembers() if m.type == tarfile.SYMTYPE and m.name == "lib/housing_characteristics"
+        ]
+        assert not symlink_entries
+        # lib/resources compatibility symlink is still present
+        resources_link = tar_f.getmember("lib/resources")
+        assert resources_link.type == tarfile.SYMTYPE
+
+
 def test_get_weather_files_to_download():
     resources_dir_path = pathlib.Path(resources_dir)
     options_file = resources_dir_path / "options_lookup.tsv"
