@@ -41,20 +41,25 @@ jobs:
           WEATHER_MIRROR_URL: ${{ vars.WEATHER_MIRROR_URL }}
         run: |
           # test_local.py only uses weather/<basename of the ResStock yml's weather_files_url>
-          WEATHER_URL=$(awk '/^weather_files_url:/ {print $2; exit}' resstock/project_national/national_baseline.yml)
+          WEATHER_URL=$(awk '/^weather_files_url:/ {print $2; exit}' resstock/project_national/national_baseline.yml | sed -e "s/^[\"']//" -e "s/[\"']$//")
+          if [ -z "$WEATHER_URL" ] || [[ "$WEATHER_URL" == \#* ]]; then
+            echo "::error::Could not extract weather_files_url from resstock/project_national/national_baseline.yml"
+            exit 1
+          fi
           WEATHER_ZIP=$(basename "$WEATHER_URL")
           mkdir weather
           cd weather
           # shortcut: data.nlr.gov is down for maintenance; remove the mirror fallback once it is back
-          if ! wget --quiet "$WEATHER_URL"; then
+          if ! wget --quiet -O "$WEATHER_ZIP" "$WEATHER_URL" || ! unzip -tq "$WEATHER_ZIP"; then
+            rm -f "$WEATHER_ZIP"
             if [ -z "$WEATHER_MIRROR_URL" ]; then
               echo "::error::Weather download from $WEATHER_URL failed and the WEATHER_MIRROR_URL repository variable is not set"
               exit 1
             fi
             echo "Weather download from $WEATHER_URL failed; using WEATHER_MIRROR_URL"
             wget --quiet -O "$WEATHER_ZIP" "$WEATHER_MIRROR_URL"
+            unzip -tq "$WEATHER_ZIP"
           fi
-          unzip -tq "$WEATHER_ZIP"
       - name: Download and Install OpenStudio
         run: |
           sudo snap install yq
