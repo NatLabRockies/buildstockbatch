@@ -17,6 +17,15 @@ Development Changelog
 
 
     .. change::
+        :tags: docker, bugfix
+        :pullreq: 543
+
+        The aws, gcp and k8s backends tag their local image build
+        nrel/buildstockbatch-crop instead of nrel/buildstockbatch, so CROP
+        builds never overwrite the local image used by ComStock runs on the
+        same machine. Pushed image tags are unchanged.
+
+    .. change::
         :tags: WorkflowGenerator, feature
         :pullreq: 480
 
