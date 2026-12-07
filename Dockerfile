@@ -1,6 +1,13 @@
 ARG OS_VER
-FROM --platform=linux/amd64 nrel/openstudio:$OS_VER as buildstockbatch
 ARG CLOUD_PLATFORM=aws
+# Optional: path (inside the build context) to a ResStock checkout whose
+# postprocessing/ directory should be bundled into the image. Without this,
+# publish_annual_results will fail at runtime because resstockpostproc is not
+# installable from PyPI. Before building, copy the directory into the context:
+#   cp -r ../resstock/postprocessing buildstockbatch/resstock-postprocessing
+#   docker buildx build --build-arg RESSTOCK_PATH=/buildstock-batch/resstock-postprocessing ...
+ARG RESSTOCK_PATH=""
+FROM --platform=linux/amd64 nrel/openstudio:$OS_VER as buildstockbatch
 ENV DEBIAN_FRONTEND=noninteractive
 COPY . /buildstock-batch/
 COPY nrel_root_ca.crt /usr/local/share/ca-certificates/
@@ -12,6 +19,11 @@ ENV VIRTUAL_ENV=/opt/buildstockbatch-venv
 ENV PATH="$VIRTUAL_ENV/bin:/root/.local/bin:/root/.cargo/bin:$PATH"
 RUN uv python install 3.11
 RUN uv venv --python 3.11 "$VIRTUAL_ENV" && uv pip install "/buildstock-batch[${CLOUD_PLATFORM}]"
+# Bundle resstockpostproc so publish_annual_results works in cloud jobs.
+# resstockpostproc is not on PyPI, so it must be installed from a local checkout.
+RUN if [ -n "$RESSTOCK_PATH" ] && [ -d "$RESSTOCK_PATH/postprocessing" ]; then \
+    uv pip install "$RESSTOCK_PATH/postprocessing"; \
+    fi
 
 # Base plus custom gems
 FROM --platform=linux/amd64 buildstockbatch as buildstockbatch-custom-gems

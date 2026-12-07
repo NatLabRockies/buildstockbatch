@@ -34,7 +34,9 @@ if [ "$DEV_MODE" = true ]; then
 fi
 
 echo "Checking for existing ResStock repository..."
-RESSTOCK_PATH="../resstock"
+
+# RESSTOCK_PATH can be overridden via environment variable; defaults to ../resstock
+RESSTOCK_PATH="${RESSTOCK_PATH:-../resstock}"
 INSTALL_POSTPROCESSING=false
 
 # Function to check if a path has a valid postprocessing folder
@@ -48,31 +50,14 @@ check_postprocessing() {
   return 1
 }
 
-# Check if default resstock folder exists and has postprocessing
+# Check default location
 if check_postprocessing "$RESSTOCK_PATH"; then
-  echo "Found existing ResStock folder with postprocessing"
+  echo "Found existing ResStock folder with postprocessing at $RESSTOCK_PATH"
 else
-  # Either folder doesn't exist or doesn't have postprocessing
   if [ -d "$RESSTOCK_PATH" ]; then
-    echo "WARNING: Found an older version of ResStock without postprocessing folder."
+    echo "WARNING: Found ResStock folder at $RESSTOCK_PATH but it has no postprocessing folder."
   else
-    echo "ResStock folder not found."
-  fi
-
-  # Ask for alternative path
-  read -p "Enter path to ResStock with postprocessing (or press Enter to skip): " ALT_PATH
-
-  if [ -z "$ALT_PATH" ]; then
-    echo "No path provided. Skipping installation of postprocessing related library to buildstockbatch."
-  elif [ ! -d "$ALT_PATH" ]; then
-    echo "WARNING: The provided path '$ALT_PATH' does not exist."
-    echo "Skipping installation of postprocessing related library to buildstockbatch."
-  elif [ ! -d "$ALT_PATH/postprocessing" ]; then
-    echo "WARNING: The provided path '$ALT_PATH' does not contain a postprocessing folder."
-    echo "Skipping installation of postprocessing related library to buildstockbatch."
-  else
-    check_postprocessing "$ALT_PATH"
-    echo "Found postprocessing folder in provided path"
+    echo "ResStock folder not found at $RESSTOCK_PATH. Skipping postprocessing installation."
   fi
 fi
 
