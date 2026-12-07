@@ -191,8 +191,10 @@ def clean_up_results_df(df, cfg, keep_upgrade_id=False):
                 pd.ArrowDtype(pa.timestamp("s"))
             )
     reference_scenarios = dict([(i, x.get("reference_scenario")) for i, x in enumerate(cfg.get("upgrades", []), 1)])
+    # object before and after map: mapping an Arrow int column keeps its dtype (ArrowInvalid on fillna),
+    # and mapping {} on object returns float64 (Pandas4Warning on fillna(""))
     results_df["apply_upgrade.reference_scenario"] = (
-        results_df["upgrade"].map(reference_scenarios).fillna("").astype(str)
+        results_df["upgrade"].astype(object).map(reference_scenarios).astype(object).fillna("").astype(str)
     )
 
     # standardize the column orders
