@@ -1,8 +1,11 @@
-import os
-import yaml
 import logging
+import os
+from unittest.mock import MagicMock, PropertyMock
+import yaml
 
+from buildstockbatch.aws import aws as aws_mod
 from buildstockbatch.aws.aws import AwsBatch
+from buildstockbatch.utils import DOCKER_LOG_CONFIG
 
 here = os.path.dirname(os.path.abspath(__file__))
 logging.basicConfig(level="DEBUG")  # Use DEBUG, INFO, or WARNING
@@ -84,3 +87,30 @@ def test_no_custom_gem_install(basic_residential_project_file):
         contents = gem_list.read()
         custom_gem = "/var/oscli/gems/ruby/2.7.0/gems/openstudio-standards-0.2.0"
         assert custom_gem not in contents
+
+
+def test_process_results_uses_docker_log_config(tmp_path, mocker):
+    """AwsBatch.process_results passes DOCKER_LOG_CONFIG so container.logs works on any log driver."""
+    buildstock_dir = tmp_path / "buildstock"
+    project_dir = buildstock_dir / "project"
+    project_dir.mkdir(parents=True)
+
+    creds = MagicMock(access_key="ak", secret_key="sk", token="tok")
+    session = MagicMock()
+    session.get_credentials.return_value.get_frozen_credentials.return_value = creds
+    mocker.patch.object(aws_mod.boto3, "Session", return_value=session)
+    mocker.patch.object(AwsBatch, "image_url", new_callable=PropertyMock, return_value="123.dkr.ecr/repo:job")
+
+    batch = AwsBatch.__new__(AwsBatch)
+    batch.cfg = {"buildstock_directory": str(buildstock_dir), "project_directory": "project"}
+    batch.buildstock_dir = str(buildstock_dir)
+    batch.project_dir = str(project_dir)
+    batch.docker_client = MagicMock()
+    container = batch.docker_client.containers.run.return_value
+    container.logs.return_value = [b"done\n"]
+
+    batch.process_results(skip_combine=True)
+
+    batch.docker_client.containers.run.assert_called_once()
+    assert batch.docker_client.containers.run.call_args.kwargs["log_config"] == DOCKER_LOG_CONFIG
+    container.logs.assert_called_once_with(stream=True)
