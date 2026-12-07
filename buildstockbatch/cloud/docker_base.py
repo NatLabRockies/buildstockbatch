@@ -647,7 +647,7 @@ class DockerBatchBase(BuildStockBatchBase):
             f"{output_path}/results/simulation_output/simulations_job{job_id}.tar.gz",
         )
 
-        # Upload the aggregated dpouts as parquet, partitioned by upgrade
+        # Upload the aggregated dpouts as a single parquet file for this job
         postprocessing.write_job_results(fs, f"{output_path}/results/simulation_output", job_id, dpouts)
 
         # Remove files (it helps docker if we don't leave a bunch of files laying around)

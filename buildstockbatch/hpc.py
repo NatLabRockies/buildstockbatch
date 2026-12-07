@@ -309,7 +309,7 @@ class SlurmBatch(BuildStockBatchBase):
             logger.info(f"Recording {len(ts_columns)} timeseries columns written by job {job_array_number}")
             postprocessing.write_timeseries_columns(ts_fs, ts_dir, job_array_number, ts_columns)
 
-        # Save the aggregated dpouts as parquet, partitioned by upgrade
+        # Save the aggregated dpouts as a single parquet file for this job
         lustre_sim_out_dir = pathlib.Path(self.results_dir) / "simulation_output"
         postprocessing.write_job_results(LocalFileSystem(), str(lustre_sim_out_dir), job_array_number, dpouts)
 
