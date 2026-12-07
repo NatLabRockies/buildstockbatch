@@ -96,7 +96,8 @@ class K8sBatch(DockerBatchBase):
 
     @property
     def docker_image(self):
-        return "nrel/buildstockbatch-crop"
+        # Per job, so two CROP runs on one machine never push each other's image.
+        return f"nrel/buildstockbatch-crop:{self.job_identifier}"
 
     @property
     def image_uri(self):

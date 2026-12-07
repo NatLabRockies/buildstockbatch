@@ -6,6 +6,8 @@ import json
 import logging
 import os
 import pathlib
+from types import SimpleNamespace
+import importlib
 import pytest
 import shutil
 import subprocess
@@ -431,4 +433,51 @@ def test_cloud_backends_use_crop_local_image_tag(module, cls):
     """CROP builds use their own local tag, so they never overwrite the nrel/buildstockbatch image used for ComStock."""
     # importorskip: an `install.sh aws` env lacks the gcp/k8s extras.
     backend = getattr(pytest.importorskip(module), cls)
-    assert backend.docker_image.fget(None) == "nrel/buildstockbatch-crop"
+    fake = SimpleNamespace(job_identifier="job_a")
+    # The job is in the local tag, so two CROP runs on one machine don't push each other's image.
+    assert backend.docker_image.fget(fake) == "nrel/buildstockbatch-crop:job_a"
+    assert backend.docker_image.fget(SimpleNamespace(job_identifier="job_b")) != backend.docker_image.fget(fake)
+
+
+@pytest.mark.parametrize(
+    "module,cls", [("buildstockbatch.aws.aws", "AwsBatch"), ("buildstockbatch.gcp.gcp", "GcpBatch")]
+)
+def test_cloud_backends_push_crop_prefixed_remote_tag(module, cls):
+    """CROP pushes to the same remote repo as ComStock, under a crop- tag, so the two never replace each other's image."""
+    backend = getattr(pytest.importorskip(module), cls)
+    assert backend.image_tag.fget(SimpleNamespace(job_identifier="job_a")) == "crop-job_a"
+    # Every push and pull site must use image_tag, or jobs pull a tag that was never pushed.
+    src = pathlib.Path(importlib.import_module(module).__file__).read_text()
+    for stale in (
+        "tag=self.job_identifier",
+        '":" + self.job_identifier',
+        "tags/{self.job_identifier}",
+        '}:{self.job_identifier}"',
+    ):
+        assert stale not in src
+
+
+def test_aws_push_image_and_image_url_use_same_tag(mocker):
+    """The tag AwsBatch pushes is the tag its Batch jobs pull."""
+    from buildstockbatch.aws.aws import AwsBatch
+
+    batch = AwsBatch.__new__(AwsBatch)
+    batch.job_identifier = "job_a"
+    batch.ecr = MagicMock()
+    batch.ecr.get_authorization_token.return_value = {
+        "authorizationData": [{"authorizationToken": "dXNlcjpwYXNz"}]  # base64 "user:pass"
+    }
+    batch.docker_client = MagicMock()
+    batch.docker_client.images.push.return_value = []
+    mocker.patch.object(
+        AwsBatch,
+        "container_repo",
+        new_callable=PropertyMock,
+        return_value={"repositoryUri": "1.dkr.ecr/nrel/buildstockbatch"},
+    )
+    batch.push_image()
+    batch.docker_client.images.get.assert_called_once_with("nrel/buildstockbatch-crop:job_a")
+    pushed_tag = batch.docker_client.images.push.call_args.kwargs["tag"]
+    assert (
+        batch.image_url == f"1.dkr.ecr/nrel/buildstockbatch:{pushed_tag}" == "1.dkr.ecr/nrel/buildstockbatch:crop-job_a"
+    )

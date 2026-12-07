@@ -305,7 +305,13 @@ class GcpBatch(DockerBatchBase):
 
     @property
     def docker_image(self):
-        return "nrel/buildstockbatch-crop"
+        # Per job, so two CROP runs on one machine never push each other's image.
+        return f"nrel/buildstockbatch-crop:{self.job_identifier}"
+
+    @property
+    def image_tag(self):
+        # CROP shares the remote repo with ComStock; the prefix keeps CROP's tags apart from ComStock's.
+        return f"crop-{self.job_identifier}"
 
     @property
     def results_dir(self):
@@ -373,11 +379,11 @@ class GcpBatch(DockerBatchBase):
         # Tag the image with a repo name for pushing to GCP AR
         image = self.docker_client.images.get(self.docker_image)
         repo_uri = self.repository_uri
-        image.tag(repo_uri, tag=self.job_identifier)
+        image.tag(repo_uri, tag=self.image_tag)
 
         # Push to the GCP AR
         last_status = None
-        for x in self.docker_client.images.push(repo_uri, tag=self.job_identifier, stream=True):
+        for x in self.docker_client.images.push(repo_uri, tag=self.image_tag, stream=True):
             try:
                 y = json.loads(x)
             except json.JSONDecodeError:
@@ -405,9 +411,9 @@ class GcpBatch(DockerBatchBase):
         package = f"{repo_name}/packages/buildstockbatch"
         # Delete the tag used by this job
         try:
-            ar_client.delete_tag(name=f"{package}/tags/{self.job_identifier}")
+            ar_client.delete_tag(name=f"{package}/tags/{self.image_tag}")
         except exceptions.NotFound:
-            logger.debug(f"No `{self.job_identifier}` tag found in Aritfact Registry")
+            logger.debug(f"No `{self.image_tag}` tag found in Aritfact Registry")
 
         # Then delete all untagged versions
         all_versions = ar_client.list_versions(
@@ -547,7 +553,7 @@ class GcpBatch(DockerBatchBase):
 
         bsb_runnable = batch_v1.Runnable()
         bsb_runnable.container = batch_v1.Runnable.Container()
-        bsb_runnable.container.image_uri = self.repository_uri + ":" + self.job_identifier
+        bsb_runnable.container.image_uri = self.repository_uri + ":" + self.image_tag
         bsb_runnable.container.entrypoint = "/bin/sh"
         bsb_runnable.container.options = "--rm"
         bsb_runnable.labels = labels
@@ -659,7 +665,8 @@ class GcpBatch(DockerBatchBase):
             f"{self.region}/jobs/{self.job_identifier}/details?project={self.gcp_project}"
         )
 
-        logger.info(f"""
+        logger.info(
+            f"""
 ╔══════════════════════════════════════════════════════════════════════════════╗
 ║ GCP Batch Job for running simulations has started!                           ║
 ║                                                                              ║
@@ -675,7 +682,8 @@ Job UID:
     {job_url}
 Results output browser (Cloud Console):
     https://console.cloud.google.com/storage/browser/{self.gcs_bucket}/{self.gcs_prefix}/results/simulation_output
-""")
+"""
+        )
 
         # Monitor job status while waiting for the job to complete
         n_completed_last_time = 0
@@ -863,7 +871,7 @@ Results output browser (Cloud Console):
                     containers=[
                         run_v2.Container(
                             name=self.job_identifier,
-                            image=self.repository_uri + ":" + self.job_identifier,
+                            image=self.repository_uri + ":" + self.image_tag,
                             resources=run_v2.ResourceRequirements(
                                 limits={
                                     "memory": f"{memory_mib}Mi",
@@ -908,7 +916,8 @@ Results output browser (Cloud Console):
         try:
             op = jobs_client.run_job(name=self.postprocessing_job_name)
 
-            logger.info(f"""
+            logger.info(
+                f"""
 ╔══════════════════════════════════════════════════════════════════════════════╗
 ║ Post-processing Cloud Run Job started!                                       ║
 ║                                                                              ║
@@ -920,7 +929,8 @@ Results output browser (Cloud Console):
 Results output browser (Cloud Console):
     https://console.cloud.google.com/storage/browser/{self.gcs_bucket}/{self.gcs_prefix}/results/
 
-Run this script with --clean to clean up the GCP environment after post-processing is complete.""")
+Run this script with --clean to clean up the GCP environment after post-processing is complete."""
+            )
         except:
             logger.warning(
                 "Post-processing Cloud Run job failed to start. "
