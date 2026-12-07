@@ -23,7 +23,9 @@ Development Changelog
         The aws, gcp and k8s backends tag their local image build
         nrel/buildstockbatch-crop instead of nrel/buildstockbatch, so CROP
         builds never overwrite the local image used by ComStock runs on the
-        same machine. Pushed image tags are unchanged.
+        same machine. Pushed images are unchanged: the AWS ECR repository name
+        stays nrel/buildstockbatch, and AWS no longer falls back to an
+        unrelated ECR repository when that one does not exist yet.
 
     .. change::
         :tags: WorkflowGenerator, feature

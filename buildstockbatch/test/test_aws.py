@@ -1,6 +1,7 @@
 import logging
 import os
 from unittest.mock import MagicMock, PropertyMock
+import pytest
 import yaml
 
 from buildstockbatch.aws import aws as aws_mod
@@ -114,3 +115,21 @@ def test_process_results_uses_docker_log_config(tmp_path, mocker):
     batch.docker_client.containers.run.assert_called_once()
     assert batch.docker_client.containers.run.call_args.kwargs["log_config"] == DOCKER_LOG_CONFIG
     container.logs.assert_called_once_with(stream=True)
+
+
+@pytest.mark.parametrize(
+    "existing,expected_create",
+    [(["other/app", "nrel/buildstockbatch"], False), (["other/app"], True), ([], True)],
+)
+def test_container_repo_is_nrel_buildstockbatch(existing, expected_create):
+    """The ECR repo stays nrel/buildstockbatch (not the local CROP tag) and never falls back to an unrelated repo."""
+    batch = AwsBatch.__new__(AwsBatch)
+    batch.ecr = MagicMock()
+    batch.ecr.describe_repositories.return_value = {"repositories": [{"repositoryName": n} for n in existing]}
+    batch.ecr.create_repository.return_value = {"repository": {"repositoryName": "nrel/buildstockbatch"}}
+
+    assert batch.container_repo["repositoryName"] == "nrel/buildstockbatch"
+    if expected_create:
+        batch.ecr.create_repository.assert_called_once_with(repositoryName="nrel/buildstockbatch")
+    else:
+        batch.ecr.create_repository.assert_not_called()
