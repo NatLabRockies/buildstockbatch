@@ -342,6 +342,46 @@ def test_build_image_uses_buildx(tmp_path, mocker, returncode):
         assert call.kwargs["log_config"] == {"type": "json-file"}
 
 
+@pytest.mark.parametrize("has_postproc", [True, False])
+def test_build_image_bundles_resstock_postprocessing(tmp_path, mocker, has_postproc):
+    """build_image copies the project's postprocessing/ into the build context and passes RESSTOCK_PATH."""
+    root_path = pathlib.Path(docker_base.__file__).parent.parent.parent
+    seen_during_build = []
+
+    def fake_run(cmd, *args, **kwargs):
+        if cmd[:3] == ["docker", "buildx", "build"]:
+            seen_during_build.append((root_path / "resstock-src" / "postprocessing" / "pyproject.toml").exists())
+        return MagicMock(returncode=0, stdout="sha256:abc\n")
+
+    mocker.patch.object(docker_base.subprocess, "run", side_effect=fake_run)
+    if has_postproc:
+        (tmp_path / "postprocessing").mkdir()
+        (tmp_path / "postprocessing" / "pyproject.toml").write_text("")
+    dbb = DockerBatchBase.__new__(DockerBatchBase)
+    dbb.cfg = {}
+    dbb.buildstock_dir = str(tmp_path)
+    dbb.os_version = "3.10.0"
+    dbb.docker_client = MagicMock()
+    dbb.docker_client.images.get.return_value.id = "sha256:abc"
+    dbb.docker_client.containers.run.return_value = b"3.10.0"
+
+    dbb.build_image("aws")
+    cmd = docker_base.subprocess.run.call_args_list[0].args[0]
+    assert ("RESSTOCK_PATH=/buildstock-batch/resstock-src" in cmd) == has_postproc
+    assert seen_during_build == [has_postproc]
+    assert not (root_path / "resstock-src").exists()
+
+
+def test_dockerfile_stage_args_declared_after_from():
+    """ARGs used inside the buildstockbatch stage must be declared after its FROM, or they are empty."""
+    root_path = pathlib.Path(docker_base.__file__).parent.parent.parent
+    lines = (root_path / "Dockerfile").read_text().splitlines()
+    from_idx = next(i for i, line in enumerate(lines) if line.startswith("FROM ") and "as buildstockbatch" in line)
+    for arg in ("CLOUD_PLATFORM", "RESSTOCK_PATH"):
+        arg_idx = next(i for i, line in enumerate(lines) if line.startswith(f"ARG {arg}"))
+        assert arg_idx > from_idx, f"ARG {arg} is declared before FROM, so it is empty inside the stage"
+
+
 @pytest.mark.parametrize("py_image", ["sha256:stale", None])
 def test_build_image_refuses_image_on_other_daemon(tmp_path, mocker, py_image):
     """build_image fails when docker-py does not see the image the CLI just built."""

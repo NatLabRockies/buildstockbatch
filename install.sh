@@ -55,7 +55,7 @@ if check_postprocessing "$RESSTOCK_PATH"; then
   echo "Found existing ResStock folder with postprocessing at $RESSTOCK_PATH"
 else
   if [ -d "$RESSTOCK_PATH" ]; then
-    echo "WARNING: Found ResStock folder at $RESSTOCK_PATH but it has no postprocessing folder."
+    echo "WARNING: Found ResStock folder at $RESSTOCK_PATH but it has no postprocessing folder. Skipping postprocessing installation."
   else
     echo "ResStock folder not found at $RESSTOCK_PATH. Skipping postprocessing installation."
   fi

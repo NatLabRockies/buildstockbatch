@@ -206,6 +206,21 @@ class DockerBatchBase(BuildStockBatchBase):
             # which stops before bundling custom gems into the image
             stage = "buildstockbatch"
 
+        # resstockpostproc is not on PyPI; bundle the project's postprocessing/ so publish_annual_results works.
+        local_postproc = pathlib.Path(self.buildstock_dir, "postprocessing")
+        resstock_src = root_path / "resstock-src"
+        resstock_args = []
+        if local_postproc.is_dir():
+            shutil.rmtree(resstock_src, ignore_errors=True)
+            shutil.copytree(local_postproc, resstock_src / "postprocessing")
+            resstock_args = ["--build-arg", "RESSTOCK_PATH=/buildstock-batch/resstock-src"]
+            logger.info(f"Bundling resstockpostproc from {local_postproc}")
+        else:
+            logger.warning(
+                f"No postprocessing/ directory in {self.buildstock_dir}; the image will not include "
+                "resstockpostproc and publish_annual_results will fail."
+            )
+
         logger.info(f"Building docker image stage: {stage} from OpenStudio {self.os_version}")
         # Use the buildx CLI: docker-py's legacy build API can't build linux/amd64 images on
         # Docker Desktop's containerd image store (e.g. on Apple Silicon).
@@ -221,6 +236,7 @@ class DockerBatchBase(BuildStockBatchBase):
             f"OS_VER={self.os_version}",
             "--build-arg",
             f"CLOUD_PLATFORM={platform}",
+            *resstock_args,
             "--progress",
             "plain",
             "--load",
@@ -229,8 +245,11 @@ class DockerBatchBase(BuildStockBatchBase):
             str(root_path),
         ]
         build_image_log = os.path.join(local_log_dir, "build_image.log")
-        with open(build_image_log, "w", encoding="utf-8") as f_out:
-            proc = subprocess.run(build_cmd, stdout=f_out, stderr=subprocess.STDOUT, text=True)
+        try:
+            with open(build_image_log, "w", encoding="utf-8") as f_out:
+                proc = subprocess.run(build_cmd, stdout=f_out, stderr=subprocess.STDOUT, text=True)
+        finally:
+            shutil.rmtree(resstock_src, ignore_errors=True)
         if proc.returncode != 0:
             with open(build_image_log, encoding="utf-8", errors="replace") as f_in:
                 for line in f_in.readlines()[-50:]:

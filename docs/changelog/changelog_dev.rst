@@ -98,12 +98,15 @@ Development Changelog
         :tags: docker, feature
         :pullreq: 542
 
-        Bundle resstockpostproc into cloud Docker images so
-        publish_annual_results works on aws, gcp, and k8s backends.
-        install.sh is now non-interactive (no read -p), and the Dockerfile
-        accepts an optional RESSTOCK_PATH build arg pointing to a ResStock
-        checkout inside the build context. When set and its postprocessing/
-        directory exists, resstockpostproc is installed via uv pip.
+        The Dockerfile accepts an optional RESSTOCK_PATH build arg pointing to
+        a directory inside the build context that holds ResStock's
+        postprocessing/ directory; when set, resstockpostproc is installed
+        into the image via uv pip (the build fails if postprocessing/ is
+        missing). The aws, gcp, and k8s backends copy the project's
+        postprocessing/ directory into the build context and pass this arg,
+        so publish_annual_results works in cloud jobs. install.sh is now non-interactive (no read -p) and
+        reads the ResStock location from the RESSTOCK_PATH environment
+        variable (default ../resstock).
 
     .. change::
         :tags: k8s, bugfix
