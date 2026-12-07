@@ -1,12 +1,14 @@
 ARG OS_VER
-# Optional "resstock" build context: ResStock's postprocessing/ directory, bundled so
-# publish_annual_results works in cloud jobs (resstockpostproc is not on PyPI). The
-# default below is empty. Pass a clean copy (no .env or .venv):
+# "resstock" build context: ResStock's postprocessing/ directory, bundled so
+# publish_annual_results works in cloud jobs (resstockpostproc is not on PyPI).
+# Required: pass a clean copy (no .env or .venv), or an empty directory to bundle nothing:
 #   docker buildx build --build-context resstock=/path/to/postprocessing-copy ...
-# To bundle nothing, still pass the context, as an empty directory: BuildKit can reuse a
-# populated COPY layer for the empty scratch default.
 # A named context keeps the staged files out of `COPY .`, so the layer cache still works.
+# Without the context, the build fails: an empty default let BuildKit reuse a cached ResStock
+# COPY layer, which put resstockpostproc into ComStock images.
 FROM scratch AS resstock
+COPY <<EOF /.no-resstock-context
+EOF
 
 FROM --platform=linux/amd64 nrel/openstudio:$OS_VER as buildstockbatch
 # Stage ARGs must come after FROM; an ARG declared before FROM is empty inside the stage.
@@ -26,7 +28,8 @@ RUN uv venv --python 3.12 "$VIRTUAL_ENV" && uv pip install "/buildstock-batch[${
 # Bundle resstockpostproc from the resstock build context, if one was given.
 # Resolve it together with buildstockbatch so it can't move buildstockbatch's pins.
 COPY --from=resstock / /resstock-postprocessing/
-RUN if [ -n "$(ls -A /resstock-postprocessing)" ]; then \
+RUN test ! -e /resstock-postprocessing/.no-resstock-context || { echo "Pass --build-context resstock=<dir>: ResStock's postprocessing/, or an empty dir to bundle nothing" >&2; exit 1; }; \
+    if [ -n "$(ls -A /resstock-postprocessing)" ]; then \
     test -f /resstock-postprocessing/pyproject.toml || { echo "The resstock build context has no pyproject.toml; pass ResStock's postprocessing/ directory" >&2; exit 1; }; \
     uv pip install "/buildstock-batch[${CLOUD_PLATFORM}]" /resstock-postprocessing && uv pip check; \
     fi

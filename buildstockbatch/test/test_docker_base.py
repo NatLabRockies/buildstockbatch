@@ -431,6 +431,8 @@ def test_dockerfile_resolves_resstockpostproc_with_buildstockbatch():
     )
     assert '"/buildstock-batch[${CLOUD_PLATFORM}]"' in line
     # Bundling is requested but broken: fail the build rather than ship an image without resstockpostproc.
+    # A build without the resstock context must fail, not silently reuse a cached ResStock layer.
+    assert "COPY <<EOF /.no-resstock-context" in (root_path / "Dockerfile").read_text()
     assert "exit 1" in (root_path / "Dockerfile").read_text().split("COPY --from=resstock", 1)[1].split("fi\n", 1)[0]
     assert "uv pip check" in line
 

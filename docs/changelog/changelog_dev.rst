@@ -98,7 +98,7 @@ Development Changelog
         :tags: docker, feature
         :pullreq: 542
 
-        The Dockerfile accepts an optional ``resstock`` build context
+        The Dockerfile takes a required ``resstock`` build context
         (``--build-context resstock=<postprocessing dir>``); when given,
         resstockpostproc is installed into the image in the same uv resolve
         as buildstockbatch, followed by ``uv pip check`` (the build fails if
@@ -106,8 +106,9 @@ Development Changelog
         postprocessing/ contains resstockpostproc (ResStock, not ComStock),
         the aws, gcp, and k8s backends stage a copy outside the repo
         (without .env, .venv or build leftovers) and pass it as that
-        context (otherwise an empty one, so a cached layer can't leak
-        resstockpostproc into ComStock images), so publish_annual_results works in cloud jobs and the
+        context (otherwise an empty one; a build without the context fails,
+        so a cached layer can't leak resstockpostproc into ComStock
+        images), so publish_annual_results works in cloud jobs and the
         Docker layer cache is kept. The image's Python
         venv moves from 3.11 to 3.12, which resstockpostproc requires.
         install.sh is now non-interactive (no read -p) and
