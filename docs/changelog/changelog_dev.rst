@@ -104,7 +104,9 @@ Development Changelog
         into the image via uv pip (the build fails if postprocessing/ is
         missing). The aws, gcp, and k8s backends copy the project's
         postprocessing/ directory into the build context and pass this arg,
-        so publish_annual_results works in cloud jobs. install.sh is now non-interactive (no read -p) and
+        so publish_annual_results works in cloud jobs. The image's Python
+        venv moves from 3.11 to 3.12, which resstockpostproc requires.
+        install.sh is now non-interactive (no read -p) and
         reads the ResStock location from the RESSTOCK_PATH environment
         variable (default ../resstock).
 

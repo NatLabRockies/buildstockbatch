@@ -19,8 +19,9 @@ RUN curl -LsSf https://astral.sh/uv/install.sh | sh
 # Put the venv on PATH so `python3 -m buildstockbatch...` in the cloud jobs finds the installed package.
 ENV VIRTUAL_ENV=/opt/buildstockbatch-venv
 ENV PATH="$VIRTUAL_ENV/bin:/root/.local/bin:/root/.cargo/bin:$PATH"
-RUN uv python install 3.11
-RUN uv venv --python 3.11 "$VIRTUAL_ENV" && uv pip install "/buildstock-batch[${CLOUD_PLATFORM}]"
+# 3.12: resstockpostproc requires Python >=3.12,<3.13, and CI tests buildstockbatch on 3.12.
+RUN uv python install 3.12
+RUN uv venv --python 3.12 "$VIRTUAL_ENV" && uv pip install "/buildstock-batch[${CLOUD_PLATFORM}]"
 # Bundle resstockpostproc so publish_annual_results works in cloud jobs.
 # resstockpostproc is not on PyPI, so it must be installed from a local checkout.
 RUN if [ -n "$RESSTOCK_PATH" ]; then \
