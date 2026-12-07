@@ -39,6 +39,7 @@ from buildstockbatch.aws.awsbase import AwsJobBase, boto_client_config
 from buildstockbatch.base import ValidationError
 from buildstockbatch.cloud import docker_base
 from buildstockbatch.utils import (
+    DOCKER_LOG_CONFIG,
     log_error_details,
     get_project_configuration,
     get_bool_env_var,
@@ -1271,6 +1272,7 @@ class AwsBatch(docker_base.DockerBatchBase):
                 name="bsb_post",
                 auto_remove=True,
                 detach=True,
+                log_config=DOCKER_LOG_CONFIG,
             )
             for msg in container.logs(stream=True):
                 logger.debug(msg)

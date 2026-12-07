@@ -229,10 +229,10 @@ class DockerBatchBase(BuildStockBatchBase):
             str(root_path),
         ]
         build_image_log = os.path.join(local_log_dir, "build_image.log")
-        with open(build_image_log, "w") as f_out:
+        with open(build_image_log, "w", encoding="utf-8") as f_out:
             proc = subprocess.run(build_cmd, stdout=f_out, stderr=subprocess.STDOUT, text=True)
         if proc.returncode != 0:
-            with open(build_image_log) as f_in:
+            with open(build_image_log, encoding="utf-8", errors="replace") as f_in:
                 for line in f_in.readlines()[-50:]:
                     logger.error(line.rstrip())
             raise RuntimeError(f"docker image build failed (exit {proc.returncode}), see {build_image_log}")
@@ -240,12 +240,15 @@ class DockerBatchBase(BuildStockBatchBase):
 
         # The CLI follows the current docker context; docker-py only reads DOCKER_HOST or the default
         # socket. Make sure docker-py sees the image just built, not a stale one on another daemon.
-        cli_image_id = subprocess.run(
-            ["docker", "image", "inspect", "--format", "{{.Id}}", self.docker_image],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout.strip()
+        try:
+            cli_image_id = subprocess.run(
+                ["docker", "image", "inspect", "--format", "{{.Id}}", self.docker_image],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+        except subprocess.CalledProcessError as e:
+            raise RuntimeError(f"Failed to inspect built image {self.docker_image}: {(e.stderr or '').strip()}") from e
         try:
             py_image_id = self.docker_client.images.get(self.docker_image).id
         except docker.errors.ImageNotFound:
@@ -278,7 +281,8 @@ class DockerBatchBase(BuildStockBatchBase):
                 self.docker_image, list_gems_cmd, remove=True, name="list_gems", log_config=DOCKER_LOG_CONFIG
             )
         except docker.errors.ContainerError as e:
-            logger.error(e.stderr.decode("utf-8"))
+            if e.stderr:
+                logger.error(e.stderr.decode("utf-8", errors="replace"))
             raise
         gem_list_log = os.path.join(local_log_dir, "openstudio_gem_list_output.log")
         with open(gem_list_log, "wb") as f_out:
