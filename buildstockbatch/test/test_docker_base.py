@@ -443,7 +443,7 @@ def test_cloud_backends_use_crop_local_image_tag(module, cls):
     "module,cls", [("buildstockbatch.aws.aws", "AwsBatch"), ("buildstockbatch.gcp.gcp", "GcpBatch")]
 )
 def test_cloud_backends_push_crop_prefixed_remote_tag(module, cls):
-    """CROP pushes to the same remote repo as ComStock, under a crop- tag, so the two never replace each other's image."""
+    """CROP shares the remote repo with ComStock under a crop- tag, so neither replaces the other's image."""
     backend = getattr(pytest.importorskip(module), cls)
     assert backend.image_tag.fget(SimpleNamespace(job_identifier="job_a")) == "crop-job_a"
     # Every push and pull site must use image_tag, or jobs pull a tag that was never pushed.
