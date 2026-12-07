@@ -357,7 +357,9 @@ def test_build_image_bundles_resstock_postprocessing(tmp_path, mocker, postproc_
             if ctx:
                 staged = pathlib.Path(ctx.split("=", 1)[1])
                 staged_dirs.append(staged)
-                assert (staged / "pyproject.toml").exists()
+                assert (staged / "pyproject.toml").exists() == has_postproc
+                if not has_postproc:
+                    assert list(staged.iterdir()) == []
                 leaked_during_build.extend(n for n in (".env", ".venv") if (staged / n).exists())
         return MagicMock(returncode=returncode, stdout="sha256:abc\n")
 
@@ -385,7 +387,8 @@ def test_build_image_bundles_resstock_postprocessing(tmp_path, mocker, postproc_
     # The postprocessing copy goes in a named build context, never as a build arg that busts the layer cache.
     assert not any(a.startswith("RESSTOCK_PATH=") for a in cmd)
     # ComStock checkouts also have postprocessing/; bundling it would change (and break) ComStock image builds.
-    assert len(staged_dirs) == int(has_postproc)
+    # Always passed, empty when not bundling: a missing context lets BuildKit reuse a populated COPY layer.
+    assert len(staged_dirs) == 1
     assert leaked_during_build == []
     for staged in staged_dirs:
         # Staged outside the repo, so `COPY .` never sees it, and removed afterwards.

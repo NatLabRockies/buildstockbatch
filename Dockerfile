@@ -1,8 +1,10 @@
 ARG OS_VER
 # Optional "resstock" build context: ResStock's postprocessing/ directory, bundled so
 # publish_annual_results works in cloud jobs (resstockpostproc is not on PyPI). The
-# default below is empty, so nothing is bundled. Pass a clean copy (no .env or .venv):
+# default below is empty. Pass a clean copy (no .env or .venv):
 #   docker buildx build --build-context resstock=/path/to/postprocessing-copy ...
+# To bundle nothing, still pass the context, as an empty directory: BuildKit can reuse a
+# populated COPY layer for the empty scratch default.
 # A named context keeps the staged files out of `COPY .`, so the layer cache still works.
 FROM scratch AS resstock
 

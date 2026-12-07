@@ -106,7 +106,8 @@ Development Changelog
         postprocessing/ contains resstockpostproc (ResStock, not ComStock),
         the aws, gcp, and k8s backends stage a copy outside the repo
         (without .env, .venv or build leftovers) and pass it as that
-        context, so publish_annual_results works in cloud jobs and the
+        context (otherwise an empty one, so a cached layer can't leak
+        resstockpostproc into ComStock images), so publish_annual_results works in cloud jobs and the
         Docker layer cache is kept. The image's Python
         venv moves from 3.11 to 3.12, which resstockpostproc requires.
         install.sh is now non-interactive (no read -p) and

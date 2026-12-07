@@ -210,25 +210,26 @@ class DockerBatchBase(BuildStockBatchBase):
         # Only for ResStock: ComStock checkouts also have a postprocessing/ (comstockpostproc), which must not
         # be installed, so ComStock image builds stay exactly as before.
         local_postproc = pathlib.Path(self.buildstock_dir, "postprocessing")
-        resstock_src = None
-        resstock_args = []
         build_image_log = os.path.join(local_log_dir, "build_image.log")
+        # Stage outside the repo: per-build isolation, without changing the `COPY .` layer. Always pass the
+        # context, empty when there is nothing to bundle: BuildKit can reuse a populated COPY layer for the
+        # Dockerfile's empty scratch default, which would put resstockpostproc into ComStock images.
+        resstock_src = pathlib.Path(tempfile.mkdtemp(prefix="resstock-src-"))
+        resstock_ctx = resstock_src / "postprocessing"
         try:
             if (local_postproc / "resstockpostproc").is_dir():
-                # Stage outside the repo: per-build isolation, without changing the `COPY .` layer.
-                resstock_src = pathlib.Path(tempfile.mkdtemp(prefix="resstock-src-"))
                 # The root .dockerignore only matches top-level names, so drop local secrets, venvs and build
                 # leftovers here; they would otherwise ship in the image pushed to the registry.
                 shutil.copytree(
                     local_postproc,
-                    resstock_src / "postprocessing",
+                    resstock_ctx,
                     ignore=shutil.ignore_patterns(
                         ".env", ".venv", "venv", ".git", "build", "*.egg-info", "__pycache__", ".pytest_cache"
                     ),
                 )
-                resstock_args = ["--build-context", f"resstock={resstock_src / 'postprocessing'}"]
                 logger.info(f"Bundling resstockpostproc from {local_postproc}")
             else:
+                resstock_ctx.mkdir()
                 logger.info(
                     f"No ResStock postprocessing in {self.buildstock_dir}; the image will not include resstockpostproc."
                 )
@@ -248,7 +249,8 @@ class DockerBatchBase(BuildStockBatchBase):
                 f"OS_VER={self.os_version}",
                 "--build-arg",
                 f"CLOUD_PLATFORM={platform}",
-                *resstock_args,
+                "--build-context",
+                f"resstock={resstock_ctx}",
                 "--progress",
                 "plain",
                 "--load",
@@ -259,8 +261,7 @@ class DockerBatchBase(BuildStockBatchBase):
             with open(build_image_log, "w", encoding="utf-8") as f_out:
                 proc = subprocess.run(build_cmd, stdout=f_out, stderr=subprocess.STDOUT, text=True)
         finally:
-            if resstock_src is not None:
-                shutil.rmtree(resstock_src, ignore_errors=True)
+            shutil.rmtree(resstock_src, ignore_errors=True)
         if proc.returncode != 0:
             with open(build_image_log, encoding="utf-8", errors="replace") as f_in:
                 for line in f_in.readlines()[-50:]:
