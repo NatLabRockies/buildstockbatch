@@ -80,6 +80,8 @@ jobs:
         uses: psf/black@stable
         with:
           src: "./buildstockbatch"
+          # Match setup.py's black~=24.0, so local `black` and CI agree.
+          version: "~=24.0"
       - name: Run PyTest and Coverage
         run: |
           cd buildstockbatch
