@@ -422,6 +422,18 @@ def test_dockerfile_stage_args_declared_after_from():
         assert arg_idx > from_idx, f"ARG {arg} is declared before FROM, so it is empty inside the stage"
 
 
+def test_dockerfile_resolves_resstockpostproc_with_buildstockbatch():
+    """resstockpostproc is installed in the same resolve as buildstockbatch, then checked, so it can't move its pins."""
+    root_path = pathlib.Path(docker_base.__file__).parent.parent.parent
+    line = next(
+        ln
+        for ln in (root_path / "Dockerfile").read_text().splitlines()
+        if "uv pip install" in ln and "RESSTOCK_PATH" in ln
+    )
+    assert '"/buildstock-batch[${CLOUD_PLATFORM}]"' in line
+    assert "uv pip check" in line
+
+
 @pytest.mark.parametrize("py_image", ["sha256:stale", None])
 def test_build_image_refuses_image_on_other_daemon(tmp_path, mocker, py_image):
     """build_image fails when docker-py does not see the image the CLI just built."""

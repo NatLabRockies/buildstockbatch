@@ -24,9 +24,10 @@ RUN uv python install 3.12
 RUN uv venv --python 3.12 "$VIRTUAL_ENV" && uv pip install "/buildstock-batch[${CLOUD_PLATFORM}]"
 # Bundle resstockpostproc so publish_annual_results works in cloud jobs.
 # resstockpostproc is not on PyPI, so it must be installed from a local checkout.
+# Resolve it together with buildstockbatch so it can't move buildstockbatch's pins.
 RUN if [ -n "$RESSTOCK_PATH" ]; then \
     test -d "$RESSTOCK_PATH/postprocessing" || { echo "RESSTOCK_PATH=$RESSTOCK_PATH has no postprocessing/ directory in the image" >&2; exit 1; }; \
-    uv pip install "$RESSTOCK_PATH/postprocessing"; \
+    uv pip install "/buildstock-batch[${CLOUD_PLATFORM}]" "$RESSTOCK_PATH/postprocessing" && uv pip check; \
     fi
 
 # Base plus custom gems
