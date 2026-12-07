@@ -18,7 +18,7 @@ Development Changelog
 
     .. change::
         :tags: docker, bugfix
-        :pullreq: PRNUM
+        :pullreq: 545
 
         The local image tag now includes the job identifier
         (nrel/buildstockbatch-crop:<job_identifier>), so two CROP runs on one
