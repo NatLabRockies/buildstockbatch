@@ -216,7 +216,15 @@ class DockerBatchBase(BuildStockBatchBase):
         try:
             if (local_postproc / "resstockpostproc").is_dir():
                 resstock_src = pathlib.Path(tempfile.mkdtemp(prefix="resstock-src-", dir=root_path))
-                shutil.copytree(local_postproc, resstock_src / "postprocessing")
+                # The root .dockerignore only matches top-level names, so drop local secrets, venvs and build
+                # leftovers here; they would otherwise ship in the image pushed to the registry.
+                shutil.copytree(
+                    local_postproc,
+                    resstock_src / "postprocessing",
+                    ignore=shutil.ignore_patterns(
+                        ".env", ".venv", "venv", ".git", "build", "*.egg-info", "__pycache__", ".pytest_cache"
+                    ),
+                )
                 resstock_args = ["--build-arg", f"RESSTOCK_PATH=/buildstock-batch/{resstock_src.name}"]
                 logger.info(f"Bundling resstockpostproc from {local_postproc}")
             else:

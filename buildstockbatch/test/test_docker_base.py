@@ -348,14 +348,18 @@ def test_build_image_bundles_resstock_postprocessing(tmp_path, mocker, postproc_
     """build_image bundles a ResStock postprocessing/, leaves ComStock alone, and cleans up even on failure."""
     has_postproc = postproc_pkg == "resstockpostproc"
     root_path = pathlib.Path(docker_base.__file__).parent.parent.parent
+    staged_before = set(root_path.glob("resstock-src-*"))
     seen_during_build = []
+    leaked_during_build = []
 
     def fake_run(cmd, *args, **kwargs):
         if cmd[:3] == ["docker", "buildx", "build"]:
             resstock_arg = next((a for a in cmd if a.startswith("RESSTOCK_PATH=")), None)
             if resstock_arg:
                 staged_name = resstock_arg.split("/")[-1]
-                seen_during_build.append((root_path / staged_name / "postprocessing" / "pyproject.toml").exists())
+                staged = root_path / staged_name / "postprocessing"
+                seen_during_build.append((staged / "pyproject.toml").exists())
+                leaked_during_build.extend(n for n in (".env", ".venv") if (staged / n).exists())
             else:
                 seen_during_build.append(False)
         return MagicMock(returncode=returncode, stdout="sha256:abc\n")
@@ -364,6 +368,9 @@ def test_build_image_bundles_resstock_postprocessing(tmp_path, mocker, postproc_
     if postproc_pkg:
         (tmp_path / "postprocessing" / postproc_pkg).mkdir(parents=True)
         (tmp_path / "postprocessing" / "pyproject.toml").write_text("")
+        # Local secrets and venvs (ignored by ResStock's postprocessing/.gitignore) must not reach the image.
+        (tmp_path / "postprocessing" / ".env").write_text("AWS_SECRET_ACCESS_KEY=x")
+        (tmp_path / "postprocessing" / ".venv" / "bin").mkdir(parents=True)
     dbb = DockerBatchBase.__new__(DockerBatchBase)
     dbb.cfg = {}
     dbb.buildstock_dir = str(tmp_path)
@@ -384,12 +391,14 @@ def test_build_image_bundles_resstock_postprocessing(tmp_path, mocker, postproc_
         assert resstock_arg.startswith("RESSTOCK_PATH=/buildstock-batch/resstock-src-")
     # ComStock checkouts also have postprocessing/; bundling it would change (and break) ComStock image builds.
     assert seen_during_build == [has_postproc]
-    assert not list(root_path.glob("resstock-src*"))
+    assert leaked_during_build == []
+    assert set(root_path.glob("resstock-src-*")) == staged_before
 
 
 def test_build_image_cleans_up_staged_postprocessing_on_copy_error(tmp_path, mocker):
     """build_image removes the staged resstock-src-* directory even if shutil.copytree fails."""
     root_path = pathlib.Path(docker_base.__file__).parent.parent.parent
+    staged_before = set(root_path.glob("resstock-src-*"))
     (tmp_path / "postprocessing" / "resstockpostproc").mkdir(parents=True)
     mocker.patch.object(docker_base.shutil, "copytree", side_effect=OSError("disk full"))
 
@@ -400,7 +409,7 @@ def test_build_image_cleans_up_staged_postprocessing_on_copy_error(tmp_path, moc
 
     with pytest.raises(OSError, match="disk full"):
         dbb.build_image("aws")
-    assert not list(root_path.glob("resstock-src*"))
+    assert set(root_path.glob("resstock-src-*")) == staged_before
 
 
 def test_dockerfile_stage_args_declared_after_from():
