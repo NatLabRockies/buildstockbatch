@@ -1018,8 +1018,9 @@ def user_cli(Batch: SlurmBatch, argv: list):
         return
 
     if args.publishannualonly:
-        # Publishing runs whether or not the yaml asks for it, so force the publication checks
-        # validate_project skips in that case. Better to fail here than after the queue wait.
+        # validate_project ran above, but its publication checks do nothing unless
+        # postprocessing:publish_annual_results is set. This flag publishes either way, so run
+        # them with force=True: better to fail now than after the sbatch queue wait.
         Batch.validate_publish_annual_results(project_filename, force=True)
         batch = Batch(project_filename)
         batch.queue_publish_annual_results(hipri=args.hipri)

@@ -509,8 +509,9 @@ def main():
     LocalBatch.validate_project(args.project_filename)
     if args.validateonly:
         return
-    # --publishannualonly publishes whether or not the yaml asks for it, so the publication
-    # checks that validate_project skips in that case have to be forced here.
+    # validate_project ran above, but its publication checks do nothing unless
+    # postprocessing:publish_annual_results is set. This flag publishes either way, so run
+    # them with force=True.
     if args.publishannualonly:
         LocalBatch.validate_publish_annual_results(args.project_filename, force=True)
     batch = LocalBatch(args.project_filename)
