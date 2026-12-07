@@ -95,6 +95,19 @@ Development Changelog
         ``2025.12.03`` generator remains available for existing projects.
 
     .. change::
+        :tags: k8s, bugfix
+        :pullreq: 541
+
+        The Kubernetes backend now atomically reserves the storage location
+        with a namespaced Kubernetes Lease before building, pushing, and
+        uploading job inputs, fixing a TOCTOU race where two concurrent runs
+        could clobber shared inputs (config.json, jobs.tar.gz, assets.tar.gz).
+        The Lease carries a TTL so it auto-expires if the holder crashes, is
+        interrupted, or is removed via ``--clean``. Requires RBAC
+        create/update/delete on ``leases`` (coordination.k8s.io/v1) in the
+        namespace.
+
+    .. change::
         :tags: aws, gcp, bugfix
         :pullreq: 536
 

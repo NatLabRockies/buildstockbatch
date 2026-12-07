@@ -82,6 +82,10 @@ class K8sBatch(DockerBatchBase):
         k8s_config.load_kube_config(context=self.k8s_cfg["kube_context"])
         logger.info(f"Using kubeconfig context {self.k8s_cfg['kube_context']}, namespace {self.namespace}")
         self.batch_api = k8s_client.BatchV1Api()
+        self.storage_api = k8s_client.CoordinationV1Api()
+        # Lease name is derived from the job identifier so two runs with the same
+        # job_identifier contend for the same lock; different identifiers get different locks.
+        self.lease_name = f"{self.job_identifier}-storage-lock"
 
     @staticmethod
     def validate_project(project_file):
@@ -179,6 +183,55 @@ class K8sBatch(DockerBatchBase):
             f"Job {name} already exists in namespace {self.namespace}. "
             "Run with --clean first, or use a different job identifier."
         )
+
+    def acquire_storage_lease(self, lease_seconds=300):
+        """Atomically reserve the storage location with a Kubernetes Lease.
+
+        The Lease has a TTL so it auto-expires if the holder crashes, is
+        interrupted (Ctrl-C), or is removed via --clean — no stale lock can
+        block a future run indefinitely. Requires RBAC create/update/delete on
+        ``leases`` in the namespace (coordination.k8s.io/v1).
+        """
+        lease = {
+            "apiVersion": "coordination.k8s.io/v1",
+            "kind": "Lease",
+            "metadata": {"name": self.lease_name, "namespace": self.namespace},
+            "spec": {
+                "holderIdentity": self.job_identifier,
+                "leaseDurationSeconds": lease_seconds,
+            },
+        }
+        try:
+            self.storage_api.create_namespaced_lease(self.namespace, lease)
+            logger.info(f"Acquired storage lease {self.lease_name} for {lease_seconds} s")
+            return
+        except ApiException as e:
+            if e.status != 409:
+                raise
+        # Lease already exists: check if the holder's Job is still running.
+        # If not, the previous run crashed — take over the lock.
+        existing = self.storage_api.read_namespaced_lease(self.lease_name, self.namespace)
+        holder = existing.spec.holderIdentity or ""
+        if holder != self.job_identifier:
+            holder_job = self._read_job(holder)
+            if holder_job and not self._finished(holder_job):
+                raise ValidationError(
+                    f"Storage location s3://{self.output_dir} is reserved by another run "
+                    f"({holder}). Wait for it to finish, run --clean, or use a different "
+                    "k8s.s3.prefix."
+                )
+            logger.warning(f"Taking over storage lease {self.lease_name} from {holder} " f"(no active Job found).")
+        self.storage_api.replace_namespaced_lease(self.lease_name, self.namespace, lease)
+        logger.info(f"Re-acquired storage lease {self.lease_name}")
+
+    def release_storage_lease(self):
+        """Release the storage lease. Files in S3 are kept."""
+        try:
+            self.storage_api.delete_namespaced_lease(self.lease_name, self.namespace)
+            logger.info(f"Released storage lease {self.lease_name}")
+        except ApiException as e:
+            if e.status != 404:
+                raise
 
     def push_image(self):
         """Tag and push the local image. Uses the credentials from ``docker login <registry>``."""
@@ -411,6 +464,7 @@ class K8sBatch(DockerBatchBase):
 
     def clean(self):
         """Delete the simulation and postprocessing Jobs and their pods. Files in S3 are kept."""
+        self.release_storage_lease()
         deleted = []
         for name in (self.job_identifier, self.postprocessing_job_name):
             try:
@@ -546,12 +600,16 @@ def main():
         batch.clean()
         return
     batch.check_jobs(postprocess_only=args.postprocessonly)
-    if not (args.missingonly or args.postprocessonly):
-        batch.check_output_dir()
+    needs_storage = not args.postprocessonly
+    if needs_storage:
+        if not args.missingonly:
+            batch.check_output_dir()
+        batch.acquire_storage_lease()
     batch.build_image("k8s")
     batch.push_image()
     if not args.postprocessonly:
         batch.run_batch()
+        batch.release_storage_lease()
     batch.process_results()
 
 

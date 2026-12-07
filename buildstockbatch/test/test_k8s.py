@@ -70,6 +70,7 @@ def batch(k8s_project, mocker):
     mocker.patch("buildstockbatch.cloud.docker_base.docker.DockerClient")
     mocker.patch.object(k8s.k8s_config, "load_kube_config")
     mocker.patch.object(k8s.k8s_client, "BatchV1Api")
+    mocker.patch.object(k8s.k8s_client, "CoordinationV1Api")
     mocker.patch.object(K8sBatch, "POLL_SECONDS", 0)
     return K8sBatch(k8s_project())
 
@@ -471,3 +472,60 @@ def test_main_checks_jobs_before_building(k8s_project, mocker):
         k8s.main()
     K8sBatch.check_jobs.assert_called_once_with(postprocess_only=True)
     build.assert_not_called()
+
+
+def lease(spec_holder="bsb-test", spec_lease_seconds=300):
+    return SimpleNamespace(spec=SimpleNamespace(holderIdentity=spec_holder, leaseDurationSeconds=spec_lease_seconds))
+
+
+def test_acquire_storage_lease_creates_when_none_exists(batch):
+    """No existing lease: create succeeds."""
+    batch.storage_api.create_namespaced_lease.return_value = None
+    batch.storage_api.read_namespaced_lease.side_effect = ApiException(status=404)
+    batch.acquire_storage_lease()
+    batch.storage_api.create_namespaced_lease.assert_called_once()
+    args = batch.storage_api.create_namespaced_lease.call_args
+    assert args.args[0] == "bsb"  # namespace
+    body = args.args[1]
+    assert body["kind"] == "Lease"
+    assert body["metadata"]["name"] == "bsb-test-storage-lock"
+    assert body["spec"]["holderIdentity"] == "bsb-test"
+    assert body["spec"]["leaseDurationSeconds"] == 300
+
+
+def test_acquire_storage_lease_refuses_active_holder(batch, mocker):
+    """Another run holds an active lease with an active Job: refuse."""
+    batch.storage_api.create_namespaced_lease.side_effect = ApiException(status=409)
+    batch.storage_api.read_namespaced_lease.return_value = lease(spec_holder="other-run")
+    mocker.patch.object(
+        K8sBatch,
+        "_read_job",
+        return_value=SimpleNamespace(
+            status=SimpleNamespace(conditions=[SimpleNamespace(type="Complete", status="False")])
+        ),
+    )
+    with pytest.raises(ValidationError, match="reserved by another run"):
+        batch.acquire_storage_lease()
+    batch.storage_api.replace_namespaced_lease.assert_not_called()
+
+
+def test_acquire_storage_lease_takes_over_from_crashed_holder(batch, mocker):
+    """Holder's lease exists but its Job is not running: take over the lock."""
+    batch.storage_api.create_namespaced_lease.side_effect = ApiException(status=409)
+    batch.storage_api.read_namespaced_lease.return_value = lease(spec_holder="crashed-run")
+    mocker.patch.object(K8sBatch, "_read_job", return_value=None)
+    batch.acquire_storage_lease()
+    batch.storage_api.replace_namespaced_lease.assert_called_once()
+
+
+def test_release_storage_lease_deletes(batch):
+    """release_storage_lease deletes the lease (ignoring 404)."""
+    batch.storage_api.delete_namespaced_lease.return_value = None
+    batch.release_storage_lease()
+    batch.storage_api.delete_namespaced_lease.assert_called_once_with("bsb-test-storage-lock", "bsb")
+
+
+def test_release_storage_lease_ignores_404(batch):
+    """release_storage_lease ignores a missing lease (already released)."""
+    batch.storage_api.delete_namespaced_lease.side_effect = ApiException(status=404)
+    batch.release_storage_lease()  # should not raise
