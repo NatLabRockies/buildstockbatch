@@ -60,12 +60,15 @@ MAX_STR_LEN = 100000  # some strings such as eplusout_err and step_errors can be
 RESULTS_PARQUET_DIR = "results_parquet"
 
 # Maps buildstockbatch sampler types to the sampler_type expected by resstockpostproc's
-# publication pipeline (how weights are allocated to geographies).
+# publication pipeline (how weights are allocated to geographies). A precomputed sample is
+# published as stratified: ResStock's precomputed buildstocks are now drawn by the stratified
+# sampler, so their buildings are allocated to the housing unit catalogue like a stratified run's.
+# The flat weight from baseline:n_buildings_represented is not used for the published weights.
 SAMPLER_TO_PUBLICATION_TYPE = {
     "residential_stratified": "stratified",
     "residential_quota": "quota",
     "residential_quota_downselect": "quota",
-    "precomputed": "quota",
+    "precomputed": "stratified",
 }
 
 # Published columns the quota-sampler weights-allocation path selects; publication is
