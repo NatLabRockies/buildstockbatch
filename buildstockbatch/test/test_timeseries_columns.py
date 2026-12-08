@@ -168,13 +168,8 @@ def test_folding_no_column_lists_is_an_error(tmp_path):
         postprocessing.combine_timeseries_columns(LocalFileSystem(auto_mkdir=True), tmp_path.as_posix())
 
 
-def test_cleanup_sim_dir_removes_the_csv_it_converted(tmp_path):
-    """The parquet holds everything the CSV did, and the CSV is the biggest thing a simulation leaves.
-
-    Keeping it costs 42 MB of text per simulation on the cluster filesystem -- 86% of one job's
-    tarball in the raw_ts_test_1k run -- for data already in a 7.6 MB parquet.
-    """
-    sim_dir = tmp_path / "up00" / "bldg0000007"
+def _write_timeseries_csv(tmp_path, building_id):
+    sim_dir = tmp_path / "up00" / f"bldg{building_id:07d}"
     (sim_dir / "run").mkdir(parents=True)
     csv_path = sim_dir / "run" / "results_timeseries.csv"
     times = pd.date_range("2018-01-01 00:15", periods=4, freq="15min")
@@ -188,6 +183,16 @@ def test_cleanup_sim_dir_removes_the_csv_it_converted(tmp_path):
     )
     units = pd.DataFrame([{"Time": "", "TimeDST": "", "TimeUTC": "", "End Use: Electricity: Cooling": "kWh"}])
     pd.concat([units, rows.astype(str)]).to_csv(csv_path, index=False)
+    return sim_dir, csv_path
+
+
+def test_cleanup_sim_dir_removes_the_csv_it_converted(tmp_path):
+    """The parquet holds everything the CSV did, and the CSV is the biggest thing a simulation leaves.
+
+    Keeping it costs 42 MB of text per simulation on the cluster filesystem -- 86% of one job's
+    tarball in the raw_ts_test_1k run -- for data already in a 7.6 MB parquet.
+    """
+    sim_dir, csv_path = _write_timeseries_csv(tmp_path, 7)
 
     ts_dir = (tmp_path / "out").as_posix()
     columns = BuildStockBatchBase.cleanup_sim_dir(
@@ -199,6 +204,19 @@ def test_cleanup_sim_dir_removes_the_csv_it_converted(tmp_path):
     assert written.is_file()
     assert pd.read_parquet(written).shape == (4, 2)
     assert not csv_path.exists()
+
+
+def test_cleanup_sim_dir_keeps_the_csv_when_asked(tmp_path):
+    """The local runner keeps it: ResStock's CI reads the raw CSV, which has columns the parquet drops."""
+    sim_dir, csv_path = _write_timeseries_csv(tmp_path, 9)
+
+    ts_dir = (tmp_path / "out").as_posix()
+    BuildStockBatchBase.cleanup_sim_dir(
+        sim_dir.as_posix(), LocalFileSystem(auto_mkdir=True), ts_dir, 0, 9, keep_timeseries_csv=True
+    )
+
+    assert (pathlib.Path(ts_dir) / "up00" / "bldg0000009.parquet").is_file()
+    assert csv_path.is_file()
 
 
 def test_cleanup_sim_dir_keeps_a_csv_it_could_not_convert(tmp_path):

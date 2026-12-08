@@ -225,6 +225,7 @@ class LocalBatch(BuildStockBatchBase):
                     upgrade_id,
                     i,
                     low_disk=low_disk,
+                    keep_timeseries_csv=True,
                 )
                 return dpout
 

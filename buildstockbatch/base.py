@@ -271,7 +271,16 @@ class BuildStockBatchBase(object):
         return sim_id, sim_dir
 
     @staticmethod
-    def cleanup_sim_dir(sim_dir, dest_fs, simout_ts_dir, upgrade_id, building_id, low_disk=False, key_buckets=0):
+    def cleanup_sim_dir(
+        sim_dir,
+        dest_fs,
+        simout_ts_dir,
+        upgrade_id,
+        building_id,
+        low_disk=False,
+        key_buckets=0,
+        keep_timeseries_csv=False,
+    ):
         """Clean up the output directory for a single simulation.
 
         :param sim_dir: simulation directory
@@ -292,6 +301,11 @@ class BuildStockBatchBase(object):
             tens of thousands of concurrent PUTs into ``up00/`` can be throttled before S3
             reacts. Zero keeps the flat layout, which is what a POSIX destination wants.
         :type key_buckets: int
+        :param keep_timeseries_csv: If true, leave run/results_timeseries.csv in place after
+            writing its parquet. The local runner sets it: its runs are small, and ResStock's CI
+            reads the raw CSV, which carries columns the parquet drops (see
+            ``keep_timeseries_column``) under their unsuffixed OpenStudio names.
+        :type keep_timeseries_csv: bool
         :return: the column names written to the timeseries parquet, or None if there was no
             timeseries to write. The raw schema is ragged across buildings -- a home with no
             garage, no PV and no heat pump has far fewer columns than one with all three -- and
@@ -398,14 +412,15 @@ class BuildStockBatchBase(object):
             timeseries_columns = list(tsdf.columns)
             del tsdf
 
-            # The parquet now holds everything this CSV did, so drop it: nothing downstream reads
-            # it, and otherwise it is tarred into simulations_job*.tar.gz and kept for the life of
-            # the run. It is by far the largest thing a simulation leaves behind -- 42 MB of text
+            # The parquet now holds everything the published results need, so drop the CSV unless
+            # asked to keep it: otherwise it is tarred into simulations_job*.tar.gz and kept for the
+            # life of the run. It is by far the largest thing a simulation leaves behind -- 42 MB of text
             # against a 7.6 MB parquet, 86% of one job's tarball in the raw_ts_test_1k run -- so
             # at a million datapoints over 35 upgrades keeping it costs a few hundred TB that the
             # cluster filesystem does not have. Only the file just converted is removed; a run
             # whose timeseries could not be written keeps its CSV to be diagnosed from.
-            os.remove(timeseries_filepath)
+            if not keep_timeseries_csv:
+                os.remove(timeseries_filepath)
 
         if low_disk:
             shutil.rmtree(sim_dir, ignore_errors=True)
