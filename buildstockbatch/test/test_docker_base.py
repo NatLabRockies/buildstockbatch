@@ -344,6 +344,101 @@ def test_build_image_uses_buildx(tmp_path, mocker, returncode):
         assert call.kwargs["log_config"] == {"type": "json-file"}
 
 
+@pytest.mark.parametrize("postproc_pkg", ["resstockpostproc", "comstockpostproc", None])
+@pytest.mark.parametrize("returncode", [0, 1])
+def test_build_image_bundles_resstock_postprocessing(tmp_path, mocker, postproc_pkg, returncode):
+    """build_image bundles a ResStock postprocessing/, leaves ComStock alone, and cleans up even on failure."""
+    has_postproc = postproc_pkg == "resstockpostproc"
+    root_path = pathlib.Path(docker_base.__file__).parent.parent.parent
+    staged_dirs = []
+    leaked_during_build = []
+
+    def fake_run(cmd, *args, **kwargs):
+        if cmd[:3] == ["docker", "buildx", "build"]:
+            ctx = next((a for a in cmd if a.startswith("resstock=")), None)
+            if ctx:
+                staged = pathlib.Path(ctx.split("=", 1)[1])
+                staged_dirs.append(staged)
+                assert (staged / "pyproject.toml").exists() == has_postproc
+                if not has_postproc:
+                    assert list(staged.iterdir()) == []
+                leaked_during_build.extend(n for n in (".env", ".venv") if (staged / n).exists())
+        return MagicMock(returncode=returncode, stdout="sha256:abc\n")
+
+    mocker.patch.object(docker_base.subprocess, "run", side_effect=fake_run)
+    if postproc_pkg:
+        (tmp_path / "postprocessing" / postproc_pkg).mkdir(parents=True)
+        (tmp_path / "postprocessing" / "pyproject.toml").write_text("")
+        # Local secrets and venvs (ignored by ResStock's postprocessing/.gitignore) must not reach the image.
+        (tmp_path / "postprocessing" / ".env").write_text("AWS_SECRET_ACCESS_KEY=x")
+        (tmp_path / "postprocessing" / ".venv" / "bin").mkdir(parents=True)
+    dbb = DockerBatchBase.__new__(DockerBatchBase)
+    dbb.cfg = {}
+    dbb.buildstock_dir = str(tmp_path)
+    dbb.os_version = "3.10.0"
+    dbb.docker_client = MagicMock()
+    dbb.docker_client.images.get.return_value.id = "sha256:abc"
+    dbb.docker_client.containers.run.return_value = b"3.10.0"
+
+    if returncode:
+        with pytest.raises(RuntimeError, match="docker image build failed"):
+            dbb.build_image("aws")
+    else:
+        dbb.build_image("aws")
+    cmd = docker_base.subprocess.run.call_args_list[0].args[0]
+    # The postprocessing copy goes in a named build context, never as a build arg that busts the layer cache.
+    assert not any(a.startswith("RESSTOCK_PATH=") for a in cmd)
+    # ComStock checkouts also have postprocessing/; bundling it would change (and break) ComStock image builds.
+    # Always passed, empty when not bundling: a missing context lets BuildKit reuse a populated COPY layer.
+    assert len(staged_dirs) == 1
+    assert leaked_during_build == []
+    for staged in staged_dirs:
+        # Staged outside the repo, so `COPY .` never sees it, and removed afterwards.
+        assert root_path not in staged.parents
+        assert not staged.parent.exists()
+
+
+def test_build_image_cleans_up_staged_postprocessing_on_copy_error(tmp_path, mocker):
+    """build_image removes the staged resstock-src-* directory even if shutil.copytree fails."""
+    (tmp_path / "postprocessing" / "resstockpostproc").mkdir(parents=True)
+    mocker.patch.object(docker_base.shutil, "copytree", side_effect=OSError("disk full"))
+    mkdtemp = mocker.spy(docker_base.tempfile, "mkdtemp")
+
+    dbb = DockerBatchBase.__new__(DockerBatchBase)
+    dbb.cfg = {}
+    dbb.buildstock_dir = str(tmp_path)
+    dbb.os_version = "3.10.0"
+
+    with pytest.raises(OSError, match="disk full"):
+        dbb.build_image("aws")
+    assert not pathlib.Path(mkdtemp.spy_return).exists()
+
+
+def test_dockerfile_stage_args_declared_after_from():
+    """ARGs used inside the buildstockbatch stage must be declared after its FROM, or they are empty."""
+    root_path = pathlib.Path(docker_base.__file__).parent.parent.parent
+    lines = (root_path / "Dockerfile").read_text().splitlines()
+    from_idx = next(i for i, line in enumerate(lines) if line.startswith("FROM ") and "as buildstockbatch" in line)
+    arg_idx = next(i for i, line in enumerate(lines) if line.startswith("ARG CLOUD_PLATFORM"))
+    assert arg_idx > from_idx, "ARG CLOUD_PLATFORM is declared before FROM, so it is empty inside the stage"
+
+
+def test_dockerfile_resolves_resstockpostproc_with_buildstockbatch():
+    """resstockpostproc is installed in the same resolve as buildstockbatch, then checked, so it can't move its pins."""
+    root_path = pathlib.Path(docker_base.__file__).parent.parent.parent
+    line = next(
+        ln
+        for ln in (root_path / "Dockerfile").read_text().splitlines()
+        if "uv pip install" in ln and "/resstock-postprocessing" in ln
+    )
+    assert '"/buildstock-batch[${CLOUD_PLATFORM}]"' in line
+    # Bundling is requested but broken: fail the build rather than ship an image without resstockpostproc.
+    # A build without the resstock context must fail, not silently reuse a cached ResStock layer.
+    assert "COPY <<EOF /.no-resstock-context" in (root_path / "Dockerfile").read_text()
+    assert "exit 1" in (root_path / "Dockerfile").read_text().split("COPY --from=resstock", 1)[1].split("fi\n", 1)[0]
+    assert "uv pip check" in line
+
+
 @pytest.mark.parametrize("py_image", ["sha256:stale", None])
 def test_build_image_refuses_image_on_other_daemon(tmp_path, mocker, py_image):
     """build_image fails when docker-py does not see the image the CLI just built."""
