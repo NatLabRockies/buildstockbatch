@@ -18,6 +18,20 @@ Development Changelog
 
     .. change::
         :tags: docker, bugfix
+        :pullreq: 545
+
+        The local image tag now includes the job identifier
+        (nrel/buildstockbatch-crop:<job_identifier>), so two CROP runs on one
+        machine no longer push each other's image. On AWS and GCP, CROP still
+        pushes to the same remote repository as ComStock, but under the tag
+        crop-<job_identifier> instead of <job_identifier>, so a CROP project
+        and a ComStock project with the same job_identifier no longer replace
+        each other's image. This changes the pushed tag; GCP clean deletes the
+        new tag. k8s pushes to its configured image_repository with the
+        unchanged <job_identifier> tag.
+
+    .. change::
+        :tags: docker, bugfix
         :pullreq: 543
 
         The aws, gcp and k8s backends tag their local image build

@@ -998,7 +998,13 @@ class AwsBatch(docker_base.DockerBatchBase):
 
     @property
     def docker_image(self):
-        return "nrel/buildstockbatch-crop"
+        # Per job, so two CROP runs on one machine never push each other's image.
+        return f"nrel/buildstockbatch-crop:{self.job_identifier}"
+
+    @property
+    def image_tag(self):
+        # CROP shares the remote repo with ComStock; the prefix keeps CROP's tags apart from ComStock's.
+        return f"crop-{self.job_identifier}"
 
     @property
     def results_dir(self):
@@ -1025,7 +1031,7 @@ class AwsBatch(docker_base.DockerBatchBase):
 
     @property
     def image_url(self):
-        return f"{self.container_repo['repositoryUri']}:{self.job_identifier}"
+        return f"{self.container_repo['repositoryUri']}:{self.image_tag}"
 
     def push_image(self):
         """
@@ -1040,9 +1046,9 @@ class AwsBatch(docker_base.DockerBatchBase):
         resp = self.docker_client.login(username=dkr_user, password=dkr_pass, registry=registry_url)
         logger.debug(resp)
         image = self.docker_client.images.get(self.docker_image)
-        image.tag(repo_url, tag=self.job_identifier)
+        image.tag(repo_url, tag=self.image_tag)
         last_status = None
-        for x in self.docker_client.images.push(repo_url, tag=self.job_identifier, stream=True):
+        for x in self.docker_client.images.push(repo_url, tag=self.image_tag, stream=True):
             try:
                 y = json.loads(x)
             except json.JSONDecodeError:

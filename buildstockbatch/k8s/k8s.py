@@ -41,7 +41,7 @@ from buildstockbatch.utils import get_project_configuration, log_error_details
 logger = logging.getLogger(__name__)
 
 # Leaves room for the "-pp" suffix of the postprocessing Job within the 63-character name limit.
-JOB_IDENTIFIER_RE = r"^[a-z]([a-z0-9-]{0,48}[a-z0-9])?$"
+JOB_IDENTIFIER_RE = r"^[a-z]([a-z0-9-]{0,48}[a-z0-9])?\Z"
 CONTAINER_SIM_DIR = pathlib.Path("/var/simdata/openstudio")
 
 
@@ -96,7 +96,8 @@ class K8sBatch(DockerBatchBase):
 
     @property
     def docker_image(self):
-        return "nrel/buildstockbatch-crop"
+        # Per job, so two CROP runs on one machine never push each other's image.
+        return f"nrel/buildstockbatch-crop:{self.job_identifier}"
 
     @property
     def image_uri(self):

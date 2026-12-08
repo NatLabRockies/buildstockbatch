@@ -6,6 +6,8 @@ import json
 import logging
 import os
 import pathlib
+import re
+from types import SimpleNamespace
 import pytest
 import shutil
 import subprocess
@@ -526,4 +528,120 @@ def test_cloud_backends_use_crop_local_image_tag(module, cls):
     """CROP builds use their own local tag, so they never overwrite the nrel/buildstockbatch image used for ComStock."""
     # importorskip: an `install.sh aws` env lacks the gcp/k8s extras.
     backend = getattr(pytest.importorskip(module), cls)
-    assert backend.docker_image.fget(None) == "nrel/buildstockbatch-crop"
+    fake = SimpleNamespace(job_identifier="job_a")
+    # The job is in the local tag, so two CROP runs on one machine don't push each other's image.
+    assert backend.docker_image.fget(fake) == "nrel/buildstockbatch-crop:job_a"
+    assert backend.docker_image.fget(SimpleNamespace(job_identifier="job_b")) != backend.docker_image.fget(fake)
+
+
+@pytest.mark.parametrize(
+    "module,cls", [("buildstockbatch.aws.aws", "AwsBatch"), ("buildstockbatch.gcp.gcp", "GcpBatch")]
+)
+def test_cloud_backends_push_crop_prefixed_remote_tag(module, cls):
+    """CROP shares the remote repo with ComStock under a crop- tag, so neither replaces the other's image."""
+    backend = getattr(pytest.importorskip(module), cls)
+    assert backend.image_tag.fget(SimpleNamespace(job_identifier="job_a")) == "crop-job_a"
+
+
+def test_aws_push_image_and_image_url_use_same_tag(mocker):
+    """The tag AwsBatch pushes is the tag its Batch jobs pull."""
+    AwsBatch = pytest.importorskip("buildstockbatch.aws.aws").AwsBatch
+
+    batch = AwsBatch.__new__(AwsBatch)
+    batch.job_identifier = "job_a"
+    batch.ecr = MagicMock()
+    batch.ecr.get_authorization_token.return_value = {
+        "authorizationData": [{"authorizationToken": "dXNlcjpwYXNz"}]  # base64 "user:pass"
+    }
+    batch.docker_client = MagicMock()
+    batch.docker_client.images.push.return_value = []
+    mocker.patch.object(
+        AwsBatch,
+        "container_repo",
+        new_callable=PropertyMock,
+        return_value={"repositoryUri": "1.dkr.ecr/nrel/buildstockbatch"},
+    )
+    batch.push_image()
+    batch.docker_client.images.get.assert_called_once_with("nrel/buildstockbatch-crop:job_a")
+    pushed_tag = batch.docker_client.images.push.call_args.kwargs["tag"]
+    assert (
+        batch.image_url == f"1.dkr.ecr/nrel/buildstockbatch:{pushed_tag}" == "1.dkr.ecr/nrel/buildstockbatch:crop-job_a"
+    )
+
+
+def test_gcp_push_clean_and_job_specs_use_crop_tag(mocker):
+    """GcpBatch pushes, cleans, and runs Batch and Cloud Run jobs with the same crop-prefixed tag."""
+    gcp_mod = pytest.importorskip("buildstockbatch.gcp.gcp")
+    GcpBatch = gcp_mod.GcpBatch
+
+    batch = GcpBatch.__new__(GcpBatch)
+    batch.job_identifier = "job-b"
+    batch.gcp_project = "proj"
+    batch.region = "us-central1"
+    batch.ar_repo = "repo"
+    batch.gcs_bucket = "bucket"
+    batch.gcs_prefix = "prefix"
+    batch.missing_only = False
+    batch.cfg = {"gcp": {}}
+
+    expected_repo_uri = "us-central1-docker.pkg.dev/proj/repo/buildstockbatch"
+    expected_tag = "crop-job-b"
+    expected_image = f"{expected_repo_uri}:{expected_tag}"
+
+    # push_image: gets local CROP image, tags and pushes remote crop-<job>
+    mocker.patch.dict(os.environ, {}, clear=False)
+    os.environ.pop("GOOGLE_APPLICATION_CREDENTIALS", None)
+    batch.docker_client = MagicMock()
+    batch.docker_client.images.push.return_value = []
+    batch.push_image()
+    batch.docker_client.images.get.assert_called_once_with("nrel/buildstockbatch-crop:job-b")
+    batch.docker_client.images.get.return_value.tag.assert_called_once_with(expected_repo_uri, tag=expected_tag)
+    batch.docker_client.images.push.assert_called_once_with(expected_repo_uri, tag=expected_tag, stream=True)
+
+    # clean: deletes the crop-<job> tag in Artifact Registry
+    mocker.patch.object(gcp_mod, "delete_job")
+    mocker.patch.object(batch, "clean_postprocessing_job")
+    ar_client = MagicMock()
+    ar_client.list_versions.return_value = []
+    mocker.patch.object(gcp_mod.artifactregistry_v1, "ArtifactRegistryClient", return_value=ar_client)
+    batch.clean()
+    ar_client.delete_tag.assert_called_once_with(
+        name="projects/proj/locations/us-central1/repositories/repo/packages/buildstockbatch/tags/crop-job-b"
+    )
+
+    # start_batch_job: Batch runnable pulls repository_uri:crop-<job>
+    subnet_client = MagicMock()
+    subnet_client.set_private_ip_google_access.return_value.error_code = 0
+    mocker.patch.object(gcp_mod.compute_v1, "SubnetworksClient", return_value=subnet_client)
+    mocker.patch.object(gcp_mod.time, "sleep")
+    batch_client = MagicMock()
+    batch_client.create_job.return_value.name = "projects/proj/locations/us-central1/jobs/job-b"
+    batch_client.create_job.return_value.uid = "uid-1"
+    finished_job = MagicMock()
+    finished_job.status.state.name = "DELETION_IN_PROGRESS"
+    finished_job.status.task_groups = {}
+    batch_client.get_job.return_value = finished_job
+    mocker.patch.object(gcp_mod.batch_v1, "BatchServiceClient", return_value=batch_client)
+    with pytest.raises(RuntimeError, match="Batch job failed"):
+        batch.start_batch_job(SimpleNamespace(n_sims_per_job=1, job_count=1))
+    create_req = batch_client.create_job.call_args.args[0]
+    assert create_req.job.task_groups[0].task_spec.runnables[0].container.image_uri == expected_image
+
+    # start_combine_results_job_on_cloud: Cloud Run container pulls repository_uri:crop-<job>
+    jobs_client = MagicMock()
+    jobs_client.run_job.side_effect = RuntimeError("stop after create_job")
+    mocker.patch.object(gcp_mod.run_v2, "JobsClient", return_value=jobs_client)
+    batch.start_combine_results_job_on_cloud("bucket/prefix/results")
+    run_req = jobs_client.create_job.call_args.kwargs["request"]
+    assert run_req.job.template.template.containers[0].image == expected_image
+
+
+def test_cloud_job_identifier_rejects_trailing_newline(mocker):
+    """Trailing newlines must not pass $ anchors into Docker image tags."""
+    gcp_mod = pytest.importorskip("buildstockbatch.gcp.gcp")
+    mocker.patch.object(gcp_mod.DockerBatchBase, "__init__", return_value=None)
+    with pytest.raises(AssertionError):
+        gcp_mod.GcpBatch("unused.yml", job_identifier="job-a\n")
+
+    k8s_mod = pytest.importorskip("buildstockbatch.k8s.k8s")
+    assert not re.match(k8s_mod.JOB_IDENTIFIER_RE, "job-a\n")
