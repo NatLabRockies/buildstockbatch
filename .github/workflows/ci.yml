@@ -40,7 +40,9 @@ jobs:
         run: |
           mkdir weather
           cd weather
-          wget --quiet https://data.nlr.gov/system/files/156/BuildStock_TMY3_FIPS.zip
+          # Temporary mirror of the data.nlr.gov weather zip
+          # wget --quiet https://data.nlr.gov/system/files/156/BuildStock_TMY3_FIPS.zip
+          wget --quiet -O BuildStock_TMY3_FIPS.zip https://github.com/NatLabRockies/resstock/releases/download/weather-tmy3-fips/Buildstock_TMY3_FIPS-1678817889.zip
       - name: Download and Install OpenStudio
         run: |
           sudo snap install yq
@@ -112,7 +114,9 @@ jobs:
         run: |
           mkdir weather
           cd weather
-          wget --quiet https://data.nlr.gov/system/files/156/BuildStock_TMY3_FIPS.zip
+          # Temporary mirror of the data.nlr.gov weather zip
+          # wget --quiet https://data.nlr.gov/system/files/156/BuildStock_TMY3_FIPS.zip
+          wget --quiet -O BuildStock_TMY3_FIPS.zip https://github.com/NatLabRockies/resstock/releases/download/weather-tmy3-fips/Buildstock_TMY3_FIPS-1678817889.zip
       - name: Download and Install OpenStudio
         run: |
           sudo snap install yq
