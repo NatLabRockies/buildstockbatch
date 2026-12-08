@@ -998,7 +998,7 @@ class AwsBatch(docker_base.DockerBatchBase):
 
     @property
     def docker_image(self):
-        return "nrel/buildstockbatch"
+        return "nrel/buildstockbatch-crop"
 
     @property
     def results_dir(self):
@@ -1010,16 +1010,18 @@ class AwsBatch(docker_base.DockerBatchBase):
 
     @property
     def container_repo(self):
-        repo_name = self.docker_image
-        repos = self.ecr.describe_repositories()
-        repo = None
-        for repo in repos["repositories"]:
-            if repo["repositoryName"] == repo_name:
-                break
-        if repo is None:
-            resp = self.ecr.create_repository(repositoryName=repo_name)
-            repo = resp["repository"]
-        return repo
+        # Fixed ECR repo name, independent of the CROP-specific local tag in docker_image.
+        repo_name = "nrel/buildstockbatch"
+        # Look up by name: an unfiltered describe_repositories() returns only the first page (100 repos).
+        try:
+            return self.ecr.describe_repositories(repositoryNames=[repo_name])["repositories"][0]
+        except self.ecr.exceptions.RepositoryNotFoundException:
+            pass
+        try:
+            return self.ecr.create_repository(repositoryName=repo_name)["repository"]
+        except self.ecr.exceptions.RepositoryAlreadyExistsException:
+            # Another run created it between the lookup and the create.
+            return self.ecr.describe_repositories(repositoryNames=[repo_name])["repositories"][0]
 
     @property
     def image_url(self):
