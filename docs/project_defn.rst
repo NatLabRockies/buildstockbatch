@@ -430,6 +430,32 @@ The configuration options for postprocessing and AWS upload are:
       ``--publishannualonly`` flag. That flag publishes whether or not this option is set, so a
       run that wants the two fully separated leaves this ``false`` and publishes afterwards.
 
+    * ``publication``: (optional) options for the publication pipeline. Anything left out keeps
+      ``resstockpostproc``'s own default.
+
+        * ``output_dir``: Local path or ``s3://`` URI for the published tree. Defaults to a
+          ``publication`` directory beside ``parquet``.
+        * ``sampling_region_version``: Which ``sampling_regions_<version>.json`` the stratified
+          allocation joins the housing unit catalogue on. **It has to be the version the sample
+          was drawn with.** The allocation matches catalogue rows to simulated buildings on
+          ``in.sampling_region_id``; join it against a different version and the two sets of
+          region ids are disjoint, so every row misses and the publication is rejected after
+          doing the whole allocation first. ``resstockpostproc`` has a default, but it follows
+          whichever version is current rather than whichever version produced this run, so pin
+          it here for any run you expect to republish later.
+        * ``null_building_threshold``: Fraction of catalogue rows allowed to match no building
+          before the run is rejected. The unmatched rows are written to
+          ``allocation_miss_report.parquet`` either way, so raise this only once you have looked
+          at that file and know why they missed.
+        * ``seed``: Seed for the random building-to-geography allocation, so identical inputs
+          produce an identical publication.
+        * ``write_workers``: Threads writing the geographic exports. This is the pipeline's only
+          parallelism knob; it is a thread pool over geographies, so memory rather than cores is
+          what limits it.
+        * ``slice_rows``: Rows per slice when writing publication files.
+        * ``rename_upgrades``: Path to a ``rename_upgrades.json`` mapping the upgrade names in
+          this project file to published names.
+
     * ``aws``: (optional) configuration related to uploading to and managing
       data in amazon web services. For this to work, please `configure aws`_.
       Including this key will cause your datasets to be uploaded to AWS,

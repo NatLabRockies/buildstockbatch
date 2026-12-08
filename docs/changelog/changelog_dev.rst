@@ -129,3 +129,14 @@ Development Changelog
         with. On Kestrel the flag submits a single-node job sized by the new ``kestrel:publication:`` section,
         rather than the heterogeneous postprocessing job: the publication pipeline is polars and never used
         the dask scheduler or worker nodes that job allocates.
+
+    .. change::
+        :tags: postprocessing, feature
+
+        ``postprocessing:publication`` gained ``sampling_region_version`` and
+        ``null_building_threshold``, the two publication knobs that depend on the run rather than on the
+        machine. The stratified allocation matches housing unit catalogue rows to simulated buildings on
+        ``in.sampling_region_id``, so it has to read the same ``sampling_regions_<version>.json`` the sample
+        was drawn with; against any other version the two sets of region ids are disjoint, every row misses,
+        and the publication is rejected after doing the whole allocation first. ``resstockpostproc`` has a
+        default, but it follows whichever version is current rather than whichever version produced the run.

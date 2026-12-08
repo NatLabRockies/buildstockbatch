@@ -890,6 +890,16 @@ def publish_annual_results(fs, results_dir, cfg):
         optional_kwargs["write_workers"] = publication_cfg["write_workers"]
     if "slice_rows" in publication_cfg:
         optional_kwargs["slice_rows"] = publication_cfg["slice_rows"]
+    # The two knobs that depend on the run rather than on the machine. The stratified
+    # allocation joins the ACS catalogue to the sample on in.sampling_region_id, so it has to
+    # read the same sampling_regions_<version>.json the sample was drawn with; join it against
+    # another version and the id sets are disjoint, every catalogue row misses, and the
+    # publication fails having done an hour of work first. resstockpostproc has a default, but
+    # it tracks whichever version is current rather than whichever version this run used.
+    if "sampling_region_version" in publication_cfg:
+        optional_kwargs["sampling_region_version"] = publication_cfg["sampling_region_version"]
+    if "null_building_threshold" in publication_cfg:
+        optional_kwargs["null_building_threshold"] = publication_cfg["null_building_threshold"]
 
     logger.info(f"Publishing annual results to {output_dir}")
     export_metadata_and_annual_results(

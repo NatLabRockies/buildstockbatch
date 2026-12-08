@@ -192,6 +192,43 @@ def test_publish_annual_results(basic_residential_project_file, mocker):
     assert not (results_path / "results_csvs_pub").exists()
     assert not (results_path / "parquet" / "pub_annual").exists()
 
+    # Unconfigured knobs are left to the pipeline's own defaults rather than pinned here
+    assert "sampling_region_version" not in kwargs
+    assert "null_building_threshold" not in kwargs
+    assert "write_workers" not in kwargs
+
+
+def test_publish_annual_results_passes_the_allocation_knobs(basic_residential_project_file, mocker):
+    """The sample's region version reaches the allocation.
+
+    The stratified allocation joins the ACS catalogue to the sample on in.sampling_region_id.
+    resstockpostproc defaults to whichever sampling_regions_<version>.json is current, not to
+    whichever one this run was sampled with, so a run on any other version has to say so or
+    every catalogue row misses.
+    """
+    project_filename, results_dir = basic_residential_project_file(
+        {
+            "schema_version": "0.6",
+            "postprocessing": {
+                "publish_annual_results": True,
+                "publication": {"sampling_region_version": "v6", "null_building_threshold": 0.02},
+            },
+        }
+    )
+
+    mocker.patch.object(BuildStockBatchBase, "weather_dir", None)
+    mocker.patch.object(BuildStockBatchBase, "get_dask_client")
+    mocker.patch.object(BuildStockBatchBase, "results_dir", results_dir)
+    mock_pipeline = mocker.MagicMock()
+    mocker.patch.object(postprocessing, "get_annual_publishing_pipeline", return_value=mock_pipeline)
+    mocker.patch.object(postprocessing, "_missing_quota_publication_columns", return_value=[])
+
+    BuildStockBatchBase(project_filename).process_results()
+
+    _, kwargs = mock_pipeline.call_args
+    assert kwargs["sampling_region_version"] == "v6"
+    assert kwargs["null_building_threshold"] == 0.02
+
 
 def test_publish_annual_results_skips_when_quota_columns_missing(basic_residential_project_file, mocker, caplog):
     """Missing quota-required columns produce a warning and skip publication only."""

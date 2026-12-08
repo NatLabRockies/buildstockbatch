@@ -52,6 +52,14 @@ Added the ``publication`` section to the kestrel configuration, holding ``time``
 ``node_memory_mb`` for the job ``--publishannualonly`` submits. It has no ``n_workers`` or
 ``n_procs``, because that job is a single polars process rather than a dask cluster.
 
+Added ``sampling_region_version`` and ``null_building_threshold`` to
+``postprocessing:publication``. The stratified allocation matches housing unit catalogue rows to
+simulated buildings on ``in.sampling_region_id``, so it has to read the same
+``sampling_regions_<version>.json`` the sample was drawn with; against any other version the two
+sets of region ids are disjoint and every row misses. ``resstockpostproc`` has a default, but it
+follows whichever version is current rather than whichever version produced the run, so pin it
+in the project file for any run you expect to republish later.
+
 Added the ``publish_annual_results`` configuration option to the postprocessing section in project yaml. When set to ``true``, additional processed annual results will be generated in both CSV and Parquet formats. This functionality, which only works for ResStock, leverages the ``resstockpostproc`` module's publishing functions. The output goes to ``postprocessing:publication:output_dir``, which defaults to a ``publication`` directory beside ``parquet``. Default is ``false``.
 
 Added the ``raw_timeseries_s3`` and ``combine_timeseries`` configuration options to the postprocessing section in project yaml. With ``raw_timeseries_s3: true`` each simulation writes its timeseries parquet straight to S3 under ``timeseries_raw/upXX/``, so nothing lands on the cluster filesystem. With ``combine_timeseries: false`` those per-simulation files are not combined into the partitioned group files. Both default to the previous behaviour (``false`` and ``true`` respectively).

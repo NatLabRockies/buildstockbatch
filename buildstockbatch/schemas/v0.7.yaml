@@ -177,6 +177,11 @@ publication-spec:
   slice_rows: int(min=1, required=False)  # Rows per slice when writing publication files
   seed: int(required=False)  # Seed for the random building-to-geography allocation (stratified sampler)
   rename_upgrades: str(required=False)  # Path to a rename_upgrades.json mapping YML upgrade names to published names
+  # Which sampling_regions_<version>.json the stratified allocation joins on. It must be the
+  # version the sample was drawn with, or almost every catalogue row finds no building.
+  sampling_region_version: str(required=False)
+  # Fraction of catalogue rows allowed to find no building before the run is rejected
+  null_building_threshold: num(min=0, max=1, required=False)
 
 aws-postprocessing-spec:
   region_name: str(required=False)
