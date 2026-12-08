@@ -423,8 +423,11 @@ The configuration options for postprocessing and AWS upload are:
     * ``publish_annual_results``: (optional, bool) When set to ``true``, postprocessing ends by
       generating additional processed annual results in both CSV and Parquet formats. For
       residential projects, this functionality uses the ``resstockpostproc`` module's publishing
-      functions to transform the data. The output goes to ``publication.output_dir``, which
-      defaults to a ``publication`` directory beside ``parquet``. Default is ``false``.
+      functions to transform the data. Runs with the ``residential_stratified`` or
+      ``precomputed`` sampler have their buildings allocated to the housing unit catalogue;
+      ``residential_quota`` runs keep the sampler's weights. The output goes to
+      ``publication.output_dir``, which defaults to a ``publication`` directory beside
+      ``parquet``. Default is ``false``.
 
       Publishing can also be run on its own, after postprocessing has finished, with the
       ``--publishannualonly`` flag. That flag publishes whether or not this option is set, so a
