@@ -17,7 +17,6 @@ import datetime as dt
 import docker
 import functools
 from fsspec.implementations.local import LocalFileSystem
-import gzip
 import itertools
 from joblib import Parallel, delayed
 import json
@@ -282,9 +281,7 @@ class LocalBatch(BuildStockBatchBase):
 
         sim_out_path = pathlib.Path(self.results_dir, "simulation_output")
 
-        results_job_json_filename = sim_out_path / "results_job0.json.gz"
-        with gzip.open(results_job_json_filename, "wt", encoding="utf-8") as f:
-            json.dump(dpouts, f)
+        postprocessing.write_job_results(LocalFileSystem(), str(sim_out_path), 0, dpouts)
         del dpouts
 
         if low_disk:

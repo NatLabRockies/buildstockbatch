@@ -152,6 +152,14 @@ postprocessing-spec:
   partition_columns: list(str(), required=False)
   aws: include('aws-postprocessing-spec', required=False)
   keep_individual_timeseries: bool(required=False)
+  # Write each simulation's timeseries parquet straight to S3 instead of into the results
+  # directory. Requires postprocessing.aws.s3; the destination is derived from its bucket and
+  # prefix, so there is no second place to configure a location. Nothing then lands on the
+  # cluster filesystem, which also makes keep_individual_timeseries moot.
+  raw_timeseries_s3: bool(required=False)
+  # Combine the per-simulation timeseries into State/County group files. Defaults to true.
+  # Set false when the consumer reads the raw per-building files instead.
+  combine_timeseries: bool(required=False)
   publish_annual_results: bool(required=False)  # Polish the results further for publication
   publication: include('publication-spec', required=False)  # Options for publish_annual_results
 

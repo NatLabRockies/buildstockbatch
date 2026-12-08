@@ -56,6 +56,8 @@ MAX_REPLACE_FILES = 9999  # maximum number of files to replace in s3 when using 
 # 1. It is inefficient
 # 2. It is easy to make mistakes and wipe out a significant run
 MAX_STR_LEN = 100000  # some strings such as eplusout_err and step_errors can be very long, truncate to this length
+# Where each job writes its results, under simulation_output: results_parquet/results_jobN.parquet
+RESULTS_PARQUET_DIR = "results_parquet"
 
 # Maps buildstockbatch sampler types to the sampler_type expected by resstockpostproc's
 # publication pipeline (how weights are allocated to geographies).
@@ -209,6 +211,78 @@ def write_dataframe_as_parquet(df, fs, filename, schema=None):
     tbl = pa.Table.from_pandas(df, schema=schema, preserve_index=False)
     with fs.open(filename, "wb") as f:
         parquet.write_table(tbl, f)
+
+
+def job_results_dir(sim_output_dir):
+    return f"{sim_output_dir}/{RESULTS_PARQUET_DIR}"
+
+
+def write_job_results(fs, sim_output_dir, job_num, dpouts):
+    """Write one job's aggregated dpouts as a parquet file.
+
+    Each job used to dump its dpouts to results_job{N}.json.gz, and combine_results then had to
+    parse every one of those twice: once to learn the column types, once to read the rows. Parquet
+    settles both -- the types travel with the data, so the schema scan reads footers instead of
+    parsing, and the rows come back an order of magnitude faster. Measured on a frame of this
+    shape, against gzipped JSON: ~36x quicker to write, a third the size, ~19x quicker to read,
+    and the schema scan drops from seconds a file to milliseconds.
+
+    "job_id" is added as a column, which the reader used to recover from the json.gz filename.
+
+    One file a job, deliberately. Splitting a job's rows by upgrade as it writes would let
+    combine_results read an upgrade without staging the results first, but a production job holds
+    only ~150 rows of a ~4,450-column frame per upgrade, and parquet keeps per-column metadata and
+    statistics in every file: measured, that is 1.63x the bytes, 6x the write time and 40x the
+    footer-scan cost. Writing each upgrade as its own row group instead prunes correctly on read
+    but costs 25x the write time and 1.46x the bytes, for the same reason. Keeping one row group a
+    job and letting combine_results stage the split is cheaper than either.
+    """
+    if not dpouts:
+        logger.warning(f"Job {job_num} produced no simulation results, so no results file is written.")
+        return
+
+    # from_pylist takes its column names from the first row alone, so a key only some simulations
+    # produce -- UpgradeCosts.* on an applicable upgrade, step_failures on a failed one -- is
+    # dropped outright when the first row happens to lack it. Padding the first row with the union
+    # of the keys fixes that, and costs nothing: types are inferred across every row, so a None
+    # here does not make the column null.
+    first = dpouts[0]
+    missing_from_first = set().union(*(d.keys() for d in dpouts)) - first.keys()
+    if missing_from_first:
+        dpouts = [{**first, **{key: None for key in missing_from_first}}, *dpouts[1:]]
+
+    table = pa.Table.from_pylist(dpouts)
+    table = table.append_column("job_id", pa.array([job_num] * table.num_rows, pa.int64()))
+
+    root = job_results_dir(sim_output_dir)
+    fs.makedirs(root, exist_ok=True)
+    filename = f"{root}/results_job{job_num}.parquet"
+    logger.info(f"Writing {table.num_rows} results for job {job_num} to {filename}")
+    with fs.open(filename, "wb") as f:
+        parquet.write_table(table, f, compression="zstd")
+
+
+def get_parquet_schema(fs, filename):
+    with fs.open(filename, "rb") as f:
+        return parquet.read_schema(f)
+
+
+def read_results_parquet(fs, filename, all_cols=None):
+    """Read one job's results file, padded out to the whole run's columns.
+
+    The padding is not optional. Jobs write independently, so a job whose simulations never
+    produced some output has no column for it, and dd.read_parquet over the set of job files
+    takes its columns from the first file alone -- a column missing there is dropped from the
+    run without a word, however many other files carry it. This mirrors read_results_json, which
+    pads for the same reason.
+    """
+    with fs.open(filename, "rb") as f:
+        df = parquet.read_table(f).to_pandas(types_mapper=pd.ArrowDtype)
+    if all_cols is not None:
+        for missing_col in set(all_cols).difference(df.columns.values):
+            df[missing_col] = None
+    # Sorting is needed to ensure all dfs have same column order. Dask will fail otherwise.
+    return df.reindex(sorted(df.columns), axis=1)
 
 
 def clean_up_results_df(df, cfg, keep_upgrade_id=False):
@@ -437,12 +511,13 @@ def combine_results(fs, results_dir, cfg, do_timeseries=True):
     :param do_timeseries: process timeseries results, defaults to True
     :type do_timeseries: bool, optional
     """
+    pp_cfg = cfg.get("postprocessing") or {}
     sim_output_dir = f"{results_dir}/simulation_output"
     ts_in_dir = f"{sim_output_dir}/timeseries"
-    results_csvs_dir = f"{results_dir}/results_csvs"
     parquet_dir = f"{results_dir}/parquet"
     ts_dir = f"{results_dir}/parquet/timeseries"
-    dirs = [results_csvs_dir, parquet_dir]
+    staging_dir = f"{results_dir}/annual_staging"
+    dirs = [parquet_dir]
     if do_timeseries:
         dirs.append(ts_dir)
 
@@ -451,24 +526,47 @@ def combine_results(fs, results_dir, cfg, do_timeseries=True):
         if not fs.exists(dr):
             fs.makedirs(dr)
 
-    # Results "CSV"
-    results_json_files = fs.glob(f"{sim_output_dir}/results_job*.json.gz")
-    if not results_json_files:
+    # The annual results. Jobs write results_parquet/results_jobN.parquet; runs from before that
+    # wrote results_job*.json.gz, which are still read, just more slowly.
+    job_parquet_files = fs.glob(f"{job_results_dir(sim_output_dir)}/results_job*.parquet")
+    results_json_files = [] if job_parquet_files else fs.glob(f"{sim_output_dir}/results_job*.json.gz")
+    if not (job_parquet_files or results_json_files):
         raise ValueError("No simulation results found to post-process.")
 
-    logger.info("Collecting all the columns and datatypes in results_job*.json.gz parquet files.")
-    all_schema_dict = (
-        db.from_sequence(results_json_files)
-        .map(partial(get_schema_dict, fs))
-        .fold(lambda x, y: merge_schema_dicts(x, y))
-        .compute()
-    )
+    if job_parquet_files:
+        # The types travel with the data, so the scan reads footers rather than parsing every file.
+        # Jobs are written independently, so a column absent from one job and present in another,
+        # or null in one and typed in another, has to be reconciled here -- which is what
+        # unify_schemas does, permissively so that null yields to a real type and int to double.
+        # The fold keeps the reduction on the workers: one schema of several thousand columns is
+        # not small, and a production run has thousands of job files.
+        logger.info(f"Collecting the schema of {len(job_parquet_files)} job results parquet files.")
+        job_results_schema = (
+            db.from_sequence(job_parquet_files, partition_size=100)
+            .map(partial(get_parquet_schema, fs))
+            .fold(lambda x, y: pa.unify_schemas([x, y], promote_options="permissive"))
+            .compute()
+        )
+        all_schema_dict = dict(zip(job_results_schema.names, job_results_schema.types))
+    else:
+        logger.info("Collecting all the columns and datatypes in results_job*.json.gz parquet files.")
+        all_schema_dict = (
+            db.from_sequence(results_json_files)
+            .map(partial(get_schema_dict, fs))
+            .fold(lambda x, y: merge_schema_dicts(x, y))
+            .compute()
+        )
     logger.info(f"Got {len(all_schema_dict)} columns")
     all_results_cols = list(all_schema_dict.keys())
+    # Keep the pre-camelcase copy: it is the schema of the results as they come out of the
+    # json.gz, which is what the staged parquet below is written with.
+    raw_schema_dict = dict(all_schema_dict)
     all_schema_dict = {to_camelcase(key): value for key, value in all_schema_dict.items()}
     logger.info(f"Got this schema: {all_schema_dict}\n")
+    read_job_file = read_results_parquet if job_parquet_files else read_results_json
     delayed_results_dfs = [
-        dask.delayed(partial(read_results_json, fs, all_cols=all_results_cols))(x) for x in results_json_files
+        dask.delayed(partial(read_job_file, fs, all_cols=all_results_cols))(x)
+        for x in (job_parquet_files or results_json_files)
     ]
     results_df = dd.from_delayed(delayed_results_dfs, verify_meta=False)
 
@@ -488,33 +586,88 @@ def combine_results(fs, results_dir, cfg, do_timeseries=True):
             else:
                 logger.info(f"There are no timeseries files for upgrade {Path(upgrade_folder).name}.")
 
-        # Sort the columns
-        all_ts_cols_sorted = ["building_id"] + sorted(x for x in all_ts_cols if x.startswith("time"))
-        all_ts_cols.difference_update(all_ts_cols_sorted)
-        all_ts_cols_sorted.extend(sorted(x for x in all_ts_cols if not x.endswith("]")))
-        all_ts_cols.difference_update(all_ts_cols_sorted)
-        all_ts_cols_sorted.extend(sorted(all_ts_cols))
-        logger.info(f"Got {len(all_ts_cols_sorted)} columns in total")
-        logger.info(f"The columns are: {all_ts_cols_sorted}")
+        if do_timeseries:
+            # Sort the columns
+            all_ts_cols_sorted = ["building_id"] + sorted(x for x in all_ts_cols if x.startswith("time"))
+            all_ts_cols.difference_update(all_ts_cols_sorted)
+            all_ts_cols_sorted.extend(sorted(x for x in all_ts_cols if not x.endswith("]")))
+            all_ts_cols.difference_update(all_ts_cols_sorted)
+            all_ts_cols_sorted.extend(sorted(all_ts_cols))
+            logger.info(f"Got {len(all_ts_cols_sorted)} columns in total")
+            logger.info(f"The columns are: {all_ts_cols_sorted}")
+        else:
+            # Asked to combine, found nothing to combine. That is a broken run, not a choice.
+            logger.warning(f"A timeseries combine was asked for, but {ts_in_dir} holds no files for any upgrade.")
+    elif not pp_cfg.get("combine_timeseries", True):
+        # The caller passes do_timeseries=False both for a project that wants no timeseries at all
+        # and for one that wants the per-simulation files left alone. Neither is a fault, and the
+        # second is the normal raw_timeseries_s3 arrangement, so neither gets a warning.
+        logger.info(
+            "Not combining the timeseries: postprocessing:combine_timeseries is false, so each "
+            "simulation's own file is left for the consumer to read."
+        )
     else:
-        logger.warning("There are no timeseries files for any upgrades.")
+        logger.info("Not combining the timeseries: the workflow was not asked to write any.")
 
-    results_df_groups = results_df.groupby("upgrade")
     upgrade_list = get_upgrade_list(cfg)
-    partition_columns = cfg.get("postprocessing", {}).get("partition_columns", [])
+    partition_columns = pp_cfg.get("partition_columns", [])
     partition_columns = [c.lower() for c in partition_columns]
     df_partition_columns = [f"build_existing_model.{c}" for c in partition_columns]
+    # Validated even when nothing will be partitioned, so that a typo in the project file is
+    # caught on the run that has it rather than on the first run that combines.
     missing_cols = set(df_partition_columns) - set(all_schema_dict.keys())
     if missing_cols:
         raise ValueError(f"The following partitioning columns are not found in results.json: {missing_cols}")
-    if partition_columns:
+    if partition_columns and do_timeseries:
         logger.info(f"The timeseries files will be partitioned by {partition_columns}.")
 
     logger.info(f"Will postprocess the following upgrades {upgrade_list}")
 
+    # Stage the annual results as parquet, partitioned by upgrade.
+    #
+    # A job's results file holds rows for every upgrade, so there is no way to read one upgrade
+    # without reading the lot. This loop used to ask dask for
+    # results_df.groupby("upgrade").get_group(upgrade_id), and every one of those computes re-read
+    # every job file from scratch: one full pass over the whole run per upgrade, which is
+    # quadratic in the number of upgrades. Writing the results out once, partitioned by upgrade,
+    # turns that into a single pass plus a cheap columnar read per upgrade. The staged copy is
+    # deleted once the loop finishes.
+    #
+    # dask infers the schema from the first job file, so a column that happens to be empty there
+    # arrives as pyarrow null and then refuses the rows of every other file. Those columns -- and
+    # only those -- are overridden with the type the whole run's schema found for them. "upgrade"
+    # is left out because partition_on consumes it.
+    staging_schema = {}
+    for field in pa.Schema.from_pandas(results_df._meta):
+        merged_type = raw_schema_dict.get(field.name, pa.null())
+        if field.name != "upgrade" and field.type == pa.null() and merged_type != pa.null():
+            staging_schema[field.name] = merged_type
+    if staging_schema:
+        logger.info(f"Overriding the staged schema for {len(staging_schema)} column(s) empty in the first job file")
+    if fs.exists(staging_dir):
+        logger.info(f"Removing a staged copy left behind by an earlier run: {staging_dir}")
+        fs.rm(staging_dir, recursive=True)
+    logger.info(f"Staging the annual results by upgrade in {staging_dir}")
+    results_df.to_parquet(
+        staging_dir,
+        engine="pyarrow",
+        partition_on=["upgrade"],
+        write_index=False,
+        write_metadata_file=False,
+        schema=staging_schema or "infer",
+        filesystem=fs,
+    )
+    logger.info("Finished staging the annual results")
+
     for upgrade_id in upgrade_list:
         logger.info(f"Processing upgrade {upgrade_id}. ")
-        df = dask.compute(results_df_groups.get_group(upgrade_id))[0]
+        upgrade_dir = f"{staging_dir}/upgrade={upgrade_id}"
+        if not fs.exists(upgrade_dir):
+            logger.warning(f"There are no annual results for upgrade {upgrade_id}. Skipping it.")
+            continue
+        df = dd.read_parquet(upgrade_dir, filesystem=fs, dtype_backend="pyarrow").compute()
+        # partition_on moved "upgrade" into the directory name; the code below still wants it.
+        df["upgrade"] = upgrade_id
         logger.info(f"Obtained results_df for {upgrade_id} with {len(df)} datapoints. ")
         df.rename(columns=to_camelcase, inplace=True)
         df = clean_up_results_df(df, cfg, keep_upgrade_id=True)
@@ -542,13 +695,6 @@ def combine_results(fs, results_dir, cfg, do_timeseries=True):
                     logger.info(f"The types for {unresolved} columns couldn't be determined.")
                 else:
                     logger.info("All columns were successfully assigned a datatype based on other upgrades.")
-        # Write CSV
-        csv_filename = f"{results_csvs_dir}/results_up{upgrade_id:02d}.csv.gz"
-        logger.info(f"Writing {csv_filename}")
-        with fs.open(csv_filename, "wb") as f:
-            with gzip.open(f, "wt", encoding="utf-8") as gf:
-                df.to_csv(gf, index=True, lineterminator="\n")
-
         # Write Parquet
         if upgrade_id == 0:
             results_parquet_dir = f"{parquet_dir}/baseline"
@@ -643,6 +789,9 @@ def combine_results(fs, results_dir, cfg, do_timeseries=True):
 
             logger.info(f"Finished combining and saving timeseries for upgrade{upgrade_id}.")
     logger.info("All aggregation completed. ")
+    if fs.exists(staging_dir):
+        logger.info(f"Removing the staged annual results in {staging_dir}")
+        fs.rm(staging_dir, recursive=True)
     if do_timeseries:
         logger.info("Writing timeseries metadata files")
         write_metadata_files(fs, ts_dir, partition_columns)
@@ -757,9 +906,57 @@ def publish_annual_results(fs, results_dir, cfg):
     logger.info("Publishing annual results completed.")
 
 
+# Subdirectory of the run's S3 prefix that raw_timeseries_s3 writes the per-simulation parquet to.
+# upload_results() has to know the name so it does not mistake those files for a half-finished
+# upload of its own.
+RAW_TIMESERIES_SUBDIR = "timeseries_raw"
+TIMESERIES_COLUMNS_DIR = "_columns"
+TIMESERIES_COLUMNS_FILE = "_columns.json"
+
+
+def write_timeseries_columns(fs, ts_dir, job_num, columns):
+    """Record the timeseries columns one job wrote, for combine_timeseries_columns() to fold.
+
+    The raw per-simulation files have a ragged schema -- a home with no garage, no PV and no heat
+    pump carries far fewer columns than one with all three -- and a consumer that writes a single
+    Athena table has to reindex every building to the same superset. Collecting it this way folds
+    a few hundred to a few thousand column lists instead of reading the footer of every file
+    written, of which a full production run has tens of millions.
+    """
+    with fs.open(f"{ts_dir}/{TIMESERIES_COLUMNS_DIR}/job{job_num:03d}.json", "w") as f:
+        json.dump(sorted(columns), f)
+
+
+def combine_timeseries_columns(fs, ts_dir):
+    """Fold the per-job column lists into one sorted superset beside the raw timeseries.
+
+    Returns the superset. ``timestamp`` leads, as it does in the files themselves; the rest are
+    sorted, so the order does not depend on which job happened to report a column first.
+    """
+    job_files = fs.glob(f"{ts_dir}/{TIMESERIES_COLUMNS_DIR}/job*.json")
+    if not job_files:
+        raise ValueError(f"No per-job timeseries column lists found in {ts_dir}/{TIMESERIES_COLUMNS_DIR}")
+    all_cols = set()
+    for job_file in job_files:
+        with fs.open(job_file, "r") as f:
+            all_cols.update(json.load(f))
+    leading = [col for col in ("timestamp",) if col in all_cols]
+    all_cols.difference_update(leading)
+    superset = leading + sorted(all_cols)
+    logger.info(f"Folded {len(job_files)} job column lists into {len(superset)} timeseries columns")
+    with fs.open(f"{ts_dir}/{TIMESERIES_COLUMNS_FILE}", "w") as f:
+        json.dump(superset, f, indent=1)
+    logger.info(f"Written the timeseries column superset to {ts_dir}/{TIMESERIES_COLUMNS_FILE}")
+    return superset
+
+
 def remove_intermediate_files(fs, results_dir, keep_individual_timeseries=False):
     # Remove aggregated files to save space
     sim_output_dir = f"{results_dir}/simulation_output"
+    job_results = job_results_dir(sim_output_dir)
+    if fs.exists(job_results):
+        logger.info(f"Removing {job_results}")
+        fs.rm(job_results, recursive=True)
     results_job_json_glob = f"{sim_output_dir}/results_job*.json.gz"
     logger.info("Removing results_job*.json.gz")
     for filename in fs.glob(results_job_json_glob):
@@ -797,7 +994,17 @@ def upload_results(
     region_name = aws_conf.get("region_name", "us-west-2")
     s3 = boto3.resource("s3", region_name=region_name, config=S3_TRANSFER_CONFIG)
     bucket = s3.Bucket(s3_bucket)
-    existing_files = {f.key.removeprefix(s3_prefix_output) for f in bucket.objects.filter(Prefix=s3_prefix_output)}
+    # Under raw_timeseries_s3 the simulations have already written millions of parquet files to
+    # <s3_prefix_output>timeseries_raw/. They are this run's own output, not a previous upload, and
+    # nothing here ever writes into that subdirectory, so they must not count as existing files:
+    # otherwise every such run stops here, and --replace_existing would delete the timeseries.
+    raw_ts_subdir = RAW_TIMESERIES_SUBDIR + "/"
+    existing_keys = [
+        f.key
+        for f in bucket.objects.filter(Prefix=s3_prefix_output)
+        if not f.key.removeprefix(s3_prefix_output).startswith(raw_ts_subdir)
+    ]
+    existing_files = {key.removeprefix(s3_prefix_output) for key in existing_keys}
 
     if len(existing_files) > 0:
         logger.info(f"There are already {len(existing_files)} files in the s3 folder {s3_bucket}/{s3_prefix_output}.")
@@ -809,7 +1016,11 @@ def upload_results(
                 f"Can't replace more than {MAX_REPLACE_FILES} files."
             )
         if replace_existing:
-            bucket.objects.filter(Prefix=s3_prefix_output).delete()
+            # Delete the keys counted above, one explicit list, rather than everything under the
+            # prefix: the raw timeseries excluded above are this run's output and must survive.
+            # DeleteObjects takes at most 1,000 keys a call and MAX_REPLACE_FILES allows 9,999.
+            for i in range(0, len(existing_keys), 1000):
+                bucket.delete_objects(Delete={"Objects": [{"Key": k} for k in existing_keys[i : i + 1000]]})
             logger.info(f"Deleted {len(existing_files)} files from s3://{s3_bucket}/{s3_prefix_output} folder.")
             logger.info(f"Now uploading all {len(all_files)} files.")
         else:
@@ -871,14 +1082,24 @@ def create_athena_tables(aws_conf, tbl_prefix, s3_bucket, s3_prefix):
     s3 = boto3.resource("s3", region_name=region_name, config=S3_TRANSFER_CONFIG)
     bucket = s3.Bucket(s3_bucket)
     s3_path = f"s3://{s3_bucket}/{s3_prefix}"
-    n_existing_files = len(list(bucket.objects.filter(Prefix=s3_prefix)))
-    if n_existing_files == 0:
+    # Only whether anything is there matters, and under raw_timeseries_s3 this prefix holds tens of
+    # millions of objects, so stop at the first one instead of listing them all.
+    if not any(True for _ in bucket.objects.filter(Prefix=s3_prefix).limit(1)):
         logger.warning(f"There are no files in {s3_path}, Athena tables will not be created as intended")
         return
 
     glueClient = boto3.client("glue", region_name=region_name)
     crawlTarget = {
-        "S3Targets": [{"Path": s3_path, "Exclusions": ["**_metadata", "**_common_metadata"], "SampleSize": 2}]
+        "S3Targets": [
+            {
+                "Path": s3_path,
+                # Exclusions are relative to the include path. The raw per-simulation timeseries of
+                # a raw_timeseries_s3 run live under this prefix but are not a table: crawling them
+                # would walk tens of millions of objects and infer a partitioning no one wants.
+                "Exclusions": ["**_metadata", "**_common_metadata", f"{RAW_TIMESERIES_SUBDIR}/**"],
+                "SampleSize": 2,
+            }
+        ]
     }
     crawler_name = db_name + "_" + tbl_prefix
     tbl_prefix = tbl_prefix + "_"

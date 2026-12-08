@@ -14,7 +14,6 @@ import argparse
 from dask.distributed import Client
 import datetime as dt
 from fsspec.implementations.local import LocalFileSystem
-import gzip
 import itertools
 from joblib import delayed, Parallel
 import json
@@ -33,7 +32,12 @@ import tempfile
 import time
 import csv
 
-from buildstockbatch.base import BuildStockBatchBase, SimulationExists
+from buildstockbatch.base import (
+    TIMESERIES_COLUMNS_KEY,
+    BuildStockBatchBase,
+    SimulationExists,
+    timeseries_destination,
+)
 from buildstockbatch.utils import (
     log_error_details,
     get_error_details,
@@ -291,12 +295,23 @@ class SlurmBatch(BuildStockBatchBase):
         logger.info("Waiting 60s to allow pkill to finish and release all files")
         time.sleep(60)
 
-        # Save the aggregated dpouts as a json file
+        # Fold this job's timeseries column lists into one and record it beside the raw files.
+        # The key has to come off every dpout before they are written: read_results_json() turns
+        # the list of dpouts into a DataFrame, and a column holding a 170-element list per row
+        # would be both meaningless and large.
+        ts_columns = set()
+        for dpout in dpouts:
+            cols = dpout.pop(TIMESERIES_COLUMNS_KEY, None)
+            if cols:
+                ts_columns.update(cols)
+        if ts_columns:
+            ts_fs, ts_dir, _ = timeseries_destination(self.cfg, self.output_dir)
+            logger.info(f"Recording {len(ts_columns)} timeseries columns written by job {job_array_number}")
+            postprocessing.write_timeseries_columns(ts_fs, ts_dir, job_array_number, ts_columns)
+
+        # Save the aggregated dpouts as a single parquet file for this job
         lustre_sim_out_dir = pathlib.Path(self.results_dir) / "simulation_output"
-        results_json = lustre_sim_out_dir / f"results_job{job_array_number}.json.gz"
-        logger.info(f"Writing results to {results_json}")
-        with gzip.open(results_json, "wt", encoding="utf-8") as f:
-            json.dump(dpouts, f)
+        postprocessing.write_job_results(LocalFileSystem(), str(lustre_sim_out_dir), job_array_number, dpouts)
 
         # Compress simulation results
         if self.cfg.get("max_minutes_per_sim") is not None:
@@ -346,6 +361,7 @@ class SlurmBatch(BuildStockBatchBase):
     def run_building(cls, output_dir, cfg, n_datapoints, i, upgrade_idx=None):
         fs = LocalFileSystem()
         upgrade_id = 0 if upgrade_idx is None else upgrade_idx + 1
+        timeseries_columns = None
 
         try:
             sim_id, sim_dir = cls.make_sim_dir(i, upgrade_idx, os.path.join(cls.local_output_dir, "simulation_output"))
@@ -463,16 +479,23 @@ class SlurmBatch(BuildStockBatchBase):
                                 pass
 
                         # Clean up simulation directory
-                        cls.cleanup_sim_dir(
+                        ts_fs, ts_dir, key_buckets = timeseries_destination(cfg, output_dir)
+                        timeseries_columns = cls.cleanup_sim_dir(
                             sim_dir,
-                            fs,
-                            f"{output_dir}/results/simulation_output/timeseries",
+                            ts_fs,
+                            ts_dir,
                             upgrade_id,
                             i,
+                            key_buckets=key_buckets,
                         )
 
         reporting_measures = cls.get_reporting_measures(cfg)
         dpout = postprocessing.read_simulation_outputs(fs, reporting_measures, sim_dir, upgrade_id, i)
+        if timeseries_columns is not None and (cfg.get("postprocessing") or {}).get("raw_timeseries_s3"):
+            # Carried back to run_job_batch, which folds the job's lists into one and strips this
+            # key before the dpouts are written out. Only the raw-timeseries path needs it: the
+            # combine reads the superset off the files it is already opening.
+            dpout[TIMESERIES_COLUMNS_KEY] = timeseries_columns
         return dpout
 
     @staticmethod
@@ -609,7 +632,7 @@ class SlurmBatch(BuildStockBatchBase):
         # Throw an error if the files already exist.
 
         if not (upload_only or continue_upload):
-            for subdir in ("parquet", "results_csvs"):
+            for subdir in ("parquet", "annual_staging"):
                 subdirpath = pathlib.Path(self.output_dir, "results", subdir)
                 if subdirpath.exists():
                     raise FileExistsError(
@@ -751,15 +774,20 @@ class SlurmBatch(BuildStockBatchBase):
                 )
 
             # Delete simulation results for jobs we're about to rerun
+            sim_output_path = results_path / "simulation_output"
             files_to_delete = [
-                f"simulations_job{job_array_id}.tar.gz",
-                f"results_job{job_array_id}.json.gz",
+                sim_output_path / f"simulations_job{job_array_id}.tar.gz",
+                sim_output_path / postprocessing.RESULTS_PARQUET_DIR / f"results_job{job_array_id}.parquet",
+                sim_output_path / f"results_job{job_array_id}.json.gz",
             ]
-            for filename in files_to_delete:
-                (results_path / "simulation_output" / filename).unlink(missing_ok=True)
+            for filepath in files_to_delete:
+                filepath.unlink(missing_ok=True)
 
         # Clear out postprocessed data so we can start from a clean slate
-        dirs_to_delete = [results_path / "results_csvs", results_path / "parquet"]
+        dirs_to_delete = [
+            results_path / "parquet",
+            results_path / "annual_staging",
+        ]
         for x in dirs_to_delete:
             if x.exists():
                 shutil.rmtree(x)

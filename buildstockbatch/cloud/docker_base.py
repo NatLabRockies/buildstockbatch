@@ -14,7 +14,6 @@ import csv
 from dataclasses import dataclass
 import docker
 from fsspec.implementations.local import LocalFileSystem
-import gzip
 import itertools
 from joblib import Parallel, delayed
 import json
@@ -648,13 +647,8 @@ class DockerBatchBase(BuildStockBatchBase):
             f"{output_path}/results/simulation_output/simulations_job{job_id}.tar.gz",
         )
 
-        # Upload aggregated dpouts as a json file
-        with fs.open(
-            f"{output_path}/results/simulation_output/results_job{job_id}.json.gz",
-            "wb",
-        ) as f1:
-            with gzip.open(f1, "wt", encoding="utf-8") as f2:
-                json.dump(dpouts, f2)
+        # Upload the aggregated dpouts as a single parquet file for this job
+        postprocessing.write_job_results(fs, f"{output_path}/results/simulation_output", job_id, dpouts)
 
         # Remove files (it helps docker if we don't leave a bunch of files laying around)
         os.remove(simulation_output_tar_filename)
@@ -667,17 +661,23 @@ class DockerBatchBase(BuildStockBatchBase):
     def find_missing_tasks(self, expected):
         """Creates a file with a list of task numbers that are missing results.
 
-        This only checks for results_job[ID].json.gz files in the results directory.
+        This checks for results_parquet/results_job[ID].parquet files, and for the
+        results_job[ID].json.gz that tasks wrote before the parquet layout.
 
         :param expected: Number of result files expected.
 
         :returns: The number of files that were missing.
         """
         fs = self.get_fs()
+        sim_output_dir = f"{self.results_dir}/simulation_output"
         done_tasks = set()
 
         try:
-            for f in fs.ls(f"{self.results_dir}/simulation_output/"):
+            job_results = postprocessing.job_results_dir(sim_output_dir)
+            for f in fs.ls(job_results) if fs.exists(job_results) else []:
+                if m := re.match(r".*results_job(\d+)\.parquet$", f):
+                    done_tasks.add(int(m.group(1)))
+            for f in fs.ls(f"{sim_output_dir}/"):
                 if m := re.match(".*results_job(\\d*).json.gz$", f):
                     done_tasks.add(int(m.group(1)))
         except FileNotFoundError:

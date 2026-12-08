@@ -8,6 +8,7 @@ import re
 import tempfile
 import os
 
+from buildstockbatch import postprocessing
 from buildstockbatch.local import LocalBatch
 from buildstockbatch.utils import get_project_configuration
 from buildstockbatch.test.shared_testing_stuff import (
@@ -66,7 +67,7 @@ def test_resstock_local_batch(project_filename):
     # Make sure all the files are there
     out_path = pathlib.Path(batch.output_dir)
     simout_path = out_path / "simulation_output"
-    assert (simout_path / "results_job0.json.gz").exists()
+    assert (simout_path / postprocessing.RESULTS_PARQUET_DIR / "results_job0.parquet").exists()
     assert (simout_path / "simulations_job0.tar.gz").exists()
 
     # Build upgrades2expected_bldgs map by scanning existing files. Not all buildings will be present
@@ -79,7 +80,10 @@ def test_resstock_local_batch(project_filename):
 
     batch.process_results()
 
-    assert (simout_path / "timeseries").exists()
+    # keep_individual_timeseries is unset for this project, so postprocessing removes the
+    # per-simulation timeseries once they have been combined into parquet/timeseries below.
+    # Until the cleanup was wired up it never ran, and this used to assert the opposite.
+    assert not (simout_path / "timeseries").exists()
     assert (simout_path / "simulations_job0.tar.gz").exists()
     base_pq = out_path / "parquet" / "baseline" / "results_up00.parquet"
     assert base_pq.exists()
@@ -89,7 +93,8 @@ def test_resstock_local_batch(project_filename):
     assert base.dtypes["completed_at"] == "timestamp[s][pyarrow]"
     assert base.shape[0] == n_datapoints
     ts_pq_path = out_path / "parquet" / "timeseries"
-    ts_time_cols = ["time", "timeutc", "timedst"]
+    # cleanup_sim_dir now replaces Time/TimeDST/TimeUTC with the single published timestamp
+    ts_time_cols = ["timestamp"]
     for upgrade_id in range(0, n_upgrades + 1):
         partition_path = ts_pq_path / f"upgrade={upgrade_id}"
         for partition_col in batch.cfg.get("postprocessing", {}).get("partition_columns", []):
@@ -103,9 +108,14 @@ def test_resstock_local_batch(project_filename):
             assert ts_pq_filename.exists()
             tsdf = pd.read_parquet(ts_pq_filename, columns=ts_time_cols)
             for col in tsdf.columns:
-                assert tsdf[col].dtype == "timestamp[s][pyarrow]"
+                # The old Time/TimeDST/TimeUTC columns were pd.ArrowDtype(timestamp("s")), which
+                # survived the round trip through pandas metadata. The published timestamp is a
+                # plain datetime64 and comes back at parquet's own resolution, so assert the kind
+                # rather than the unit.
+                assert pd.api.types.is_datetime64_any_dtype(tsdf[col])
 
-        assert (out_path / "results_csvs" / f"results_up{upgrade_id:02d}.csv.gz").exists()
+        if upgrade_id == 0:
+            assert (out_path / "parquet" / "baseline" / "results_up00.parquet").exists()
         if upgrade_id >= 1:
             upg_pq = out_path / "parquet" / "upgrades" / f"upgrade={upgrade_id}" / f"results_up{upgrade_id:02d}.parquet"
             assert upg_pq.exists()

@@ -3,6 +3,7 @@ import gzip
 import json
 import logging
 import os
+import pandas as pd
 import pathlib
 import re
 import pytest
@@ -12,7 +13,7 @@ from unittest.mock import patch, MagicMock
 from buildstockbatch import postprocessing
 from buildstockbatch.base import BuildStockBatchBase
 from buildstockbatch.exc import ValidationError
-from buildstockbatch.utils import get_project_configuration, read_csv
+from buildstockbatch.utils import get_project_configuration
 
 postprocessing.performance_report = MagicMock()
 
@@ -53,8 +54,11 @@ def test_report_additional_results_csv_columns(basic_residential_project_file):
 
     postprocessing.combine_results(fs, results_dir, cfg, do_timeseries=False)
 
-    for upgrade_id in (0, 1):
-        df = read_csv(str(results_dir / "results_csvs" / f"results_up{upgrade_id:02d}.csv.gz"))
+    for parquet_path in (
+        results_dir / "parquet" / "baseline" / "results_up00.parquet",
+        results_dir / "parquet" / "upgrades" / "upgrade=1" / "results_up01.parquet",
+    ):
+        df = pd.read_parquet(parquet_path)
         assert "Measure Failed" in df[df["building_id"] == 3]["step_failures"].iloc[0]
         assert (
             "EnergyPlus Terminated with Error: Building ID is 3" in df[df["building_id"] == 3]["eplusout_err"].iloc[0]
@@ -112,6 +116,45 @@ def test_upgrade_missing_ts(basic_residential_project_file, mocker, caplog):
     record = caplog.records[0]
     assert record.levelname == "WARNING"
     assert record.message == "There are no timeseries files for upgrade1."
+
+
+def test_no_combine_is_not_a_warning(basic_residential_project_file, mocker, caplog):
+    """combine_timeseries: false is a choice, so it must not look like a fault in the log.
+
+    This is the normal raw_timeseries_s3 arrangement: every simulation has already written its own
+    file somewhere else, and nothing is meant to be combined here. A warning on that path sends
+    whoever reads the log hunting for a problem that is not there.
+    """
+    caplog.set_level(logging.INFO, logger="buildstockbatch.postprocessing")
+
+    project_filename, results_dir = basic_residential_project_file({"postprocessing": {"combine_timeseries": False}})
+    mocker.patch.object(BuildStockBatchBase, "weather_dir", None)
+    mocker.patch.object(BuildStockBatchBase, "get_dask_client")
+    mocker.patch.object(BuildStockBatchBase, "results_dir", results_dir)
+    BuildStockBatchBase(project_filename).process_results()
+
+    assert [r.message for r in caplog.records if r.levelname == "WARNING"] == []
+    assert any("combine_timeseries is false" in r.message for r in caplog.records)
+    # The partitioning of timeseries files is not news on a run that writes none.
+    assert not any("will be partitioned by" in r.message for r in caplog.records)
+
+
+def test_combine_with_nothing_to_combine_warns(basic_residential_project_file, mocker, caplog):
+    """A combine that was asked for and found no files anywhere is a broken run, and does warn."""
+    caplog.set_level(logging.WARNING, logger="buildstockbatch.postprocessing")
+
+    project_filename, results_dir = basic_residential_project_file()
+    for upgrade_dir in (pathlib.Path(results_dir) / "simulation_output" / "timeseries").glob("up*"):
+        for filename in upgrade_dir.glob("*.parquet"):
+            os.remove(filename)
+
+    mocker.patch.object(BuildStockBatchBase, "weather_dir", None)
+    mocker.patch.object(BuildStockBatchBase, "get_dask_client")
+    mocker.patch.object(BuildStockBatchBase, "results_dir", results_dir)
+    BuildStockBatchBase(project_filename).process_results()
+
+    messages = [r.message for r in caplog.records if r.levelname == "WARNING"]
+    assert any("timeseries combine was asked for" in m for m in messages), messages
 
 
 def test_publish_annual_results(basic_residential_project_file, mocker):
@@ -174,7 +217,7 @@ def test_publish_annual_results_skips_when_quota_columns_missing(basic_residenti
         "Skipping publish_annual_results" in record.message and "weight" in record.message for record in caplog.records
     )
     # Regular outputs are unaffected
-    assert (pathlib.Path(results_dir) / "results_csvs" / "results_up00.csv.gz").exists()
+    assert (pathlib.Path(results_dir) / "parquet" / "baseline" / "results_up00.parquet").exists()
 
 
 def test_publish_annual_results_unsupported_filesystem(basic_residential_project_file, mocker):
@@ -317,8 +360,176 @@ def test_replace_existing(basic_residential_project_file, mocker, scenario):
             continue_upload=scenario["continue_upload"],
         )
         if scenario["replace_existing"]:
-            # Assert that the mock S3's rm method was called, which means files are being replaced
-            mock_bucket.objects.filter.return_value.delete.assert_called()
+            # The existing key is deleted by name, not by wiping the whole prefix
+            mock_bucket.delete_objects.assert_called_once_with(
+                Delete={"Objects": [{"Key": "dummy/path/results.csv.gz"}]}
+            )
         else:
-            # Assert that the mock S3's rm method was not called
-            mock_bucket.objects.filter.return_value.delete.assert_not_called()
+            mock_bucket.delete_objects.assert_not_called()
+
+
+def test_upload_does_not_see_the_raw_timeseries_as_a_previous_upload(basic_residential_project_file, mocker):
+    """The per-simulation parquet of a raw_timeseries_s3 run shares the run's prefix.
+
+    It is this run's own output, so it must neither block the upload nor be deleted by
+    --replace_existing.
+    """
+    mocker.patch("s3fs.S3FileSystem", new=mocker.MagicMock())
+    mocker.patch("boto3.resource", new=mocker.MagicMock())
+
+    project_filename, results_dir = basic_residential_project_file(
+        {"postprocessing": {"aws": {"s3": {"bucket": "dummy", "prefix": "dummy"}}}}
+    )
+    mocker.patch.object(BuildStockBatchBase, "weather_dir", None)
+    mocker.patch.object(BuildStockBatchBase, "get_dask_client")
+    mocker.patch.object(BuildStockBatchBase, "results_dir", results_dir)
+    bsb = BuildStockBatchBase(project_filename)
+
+    results_path = pathlib.Path(results_dir)
+    (results_path / "simulation_output").mkdir(parents=True, exist_ok=True)
+    (results_path / "simulation_output" / "results_job0.json.gz").touch()
+    (results_path / "parquet").mkdir(parents=True, exist_ok=True)
+
+    mock_bucket = mocker.patch("boto3.resource").return_value.Bucket.return_value
+    objects_filter = mocker.MagicMock()
+    mock_bucket.objects.filter.return_value = objects_filter
+    run_prefix = f"dummy/{results_path.name}/"
+    objects_filter.__iter__.return_value = [
+        mocker.MagicMock(key=f"{run_prefix}{postprocessing.RAW_TIMESERIES_SUBDIR}/up00/a7/bldg0000001.parquet"),
+        mocker.MagicMock(key=f"{run_prefix}{postprocessing.RAW_TIMESERIES_SUBDIR}/up01/3f/bldg0000002.parquet"),
+    ]
+
+    # Nothing but raw timeseries is there, so this is a first upload: no flag needed, no error.
+    bsb.upload_results(
+        aws_conf=bsb.cfg.get("postprocessing", {}).get("aws", {}),
+        output_dir=results_dir,
+        results_dir=results_dir,
+        buildstock_csv_filename=None,
+    )
+    mock_bucket.delete_objects.assert_not_called()
+    objects_filter.delete.assert_not_called()
+
+
+def _dpouts_from_raw_simulations(fs, sim_out_dir, reporting_measures=()):
+    """Rebuild the dpouts a job would have aggregated, from the raw simulation output."""
+    dpouts = []
+    for filename in sim_out_dir.rglob("data_point_out.json"):
+        sim_dir = str(filename.parent.parent)
+        upgrade_id = int(re.search(r"up(\d+)", sim_dir).group(1))
+        building_id = int(re.search(r"bldg(\d+)", sim_dir).group(1))
+        dpouts.append(
+            postprocessing.read_simulation_outputs(fs, list(reporting_measures), sim_dir, upgrade_id, building_id)
+        )
+    return dpouts
+
+
+def test_write_job_results_keeps_every_column(basic_residential_project_file, tmp_path):
+    """A job writes one parquet file, and no column is lost on the way in."""
+    _, results_dir = basic_residential_project_file(raw=True)
+    fs = LocalFileSystem()
+    dpouts = _dpouts_from_raw_simulations(fs, pathlib.Path(results_dir) / "simulation_output")
+    assert {d["upgrade"] for d in dpouts} == {0, 1}
+
+    postprocessing.write_job_results(fs, str(tmp_path), 7, dpouts)
+
+    written = pd.read_parquet(tmp_path / postprocessing.RESULTS_PARQUET_DIR / "results_job7.parquet")
+    assert len(written) == len(dpouts)
+    assert (written["job_id"] == 7).all()  # job_id is a column now, not something parsed from the filename
+    assert sorted(written["upgrade"].unique()) == [0, 1]
+    # UpgradeCosts.* exist only on the upgrade rows, which are not the first dpout, and
+    # step_failures only on the failed one. pyarrow takes its column names from the first row
+    # alone, so without the padding in write_job_results these would be dropped without a word.
+    assert set().union(*(d.keys() for d in dpouts)) <= set(written.columns)
+    assert written["UpgradeCosts.option_01_cost_usd"].notna().any()
+    assert written["step_failures"].notna().any()
+
+
+def test_write_job_results_with_no_simulations(tmp_path, caplog):
+    """A job that produced nothing writes no file and says so, rather than an unreadable one."""
+    caplog.set_level(logging.WARNING, logger="buildstockbatch.postprocessing")
+    postprocessing.write_job_results(LocalFileSystem(), str(tmp_path), 3, [])
+
+    assert not (tmp_path / postprocessing.RESULTS_PARQUET_DIR).exists()
+    assert any("no simulation results" in record.message for record in caplog.records)
+
+
+def test_job_parquet_and_json_gz_give_the_same_annual_results(basic_residential_project_file):
+    """The parquet job layout produces what the legacy results_job*.json.gz produced.
+
+    Runs combine_results over both layouts of the same simulations and compares the annual
+    parquet, which is the whole point of the change: the layout is faster to write and read but
+    must not alter a single value.
+    """
+    project_filename, results_dir = basic_residential_project_file(raw=True)
+    fs = LocalFileSystem()
+    results_dir = pathlib.Path(results_dir)
+    sim_out_dir = results_dir / "simulation_output"
+    dpouts = _dpouts_from_raw_simulations(fs, sim_out_dir)
+    cfg = get_project_configuration(project_filename)
+
+    annual = ("parquet/baseline/results_up00.parquet", "parquet/upgrades/upgrade=1/results_up01.parquet")
+
+    with gzip.open(sim_out_dir / "results_job0.json.gz", "wt", encoding="utf-8") as f:
+        json.dump(dpouts, f)
+    postprocessing.combine_results(fs, results_dir, cfg, do_timeseries=False)
+    from_json = {path: pd.read_parquet(results_dir / path) for path in annual}
+
+    shutil.rmtree(results_dir / "parquet")
+    (sim_out_dir / "results_job0.json.gz").unlink()
+    postprocessing.write_job_results(fs, str(sim_out_dir), 0, dpouts)
+    postprocessing.combine_results(fs, results_dir, cfg, do_timeseries=False)
+    from_parquet = {path: pd.read_parquet(results_dir / path) for path in annual}
+
+    for path in annual:
+        pd.testing.assert_frame_equal(
+            from_parquet[path].sort_index(axis=1), from_json[path].sort_index(axis=1), check_dtype=False
+        )
+
+
+def test_a_column_only_one_job_produced_survives(basic_residential_project_file):
+    """Jobs write independently, so the run's columns are the union of theirs, not the first's.
+
+    dd.read_parquet over a set of files takes its columns from the first file alone, so a column
+    that job 0 never produced -- an upgrade cost where that job ran only baselines, a step failure
+    where none of its simulations failed -- would be dropped from the whole run without a word.
+    """
+    project_filename, results_dir = basic_residential_project_file(raw=True)
+    fs = LocalFileSystem()
+    results_dir = pathlib.Path(results_dir)
+    sim_out_dir = results_dir / "simulation_output"
+    dpouts = _dpouts_from_raw_simulations(fs, sim_out_dir)
+
+    # Split the simulations across two jobs so that one of them alone has the upgrade columns
+    baselines = [d for d in dpouts if d["upgrade"] == 0]
+    upgrades = [d for d in dpouts if d["upgrade"] == 1]
+    assert baselines and upgrades
+    postprocessing.write_job_results(fs, str(sim_out_dir), 0, baselines)
+    postprocessing.write_job_results(fs, str(sim_out_dir), 1, upgrades)
+    assert "UpgradeCosts.option_01_cost_usd" not in pd.read_parquet(
+        sim_out_dir / postprocessing.RESULTS_PARQUET_DIR / "results_job0.parquet"
+    )
+
+    postprocessing.combine_results(fs, results_dir, get_project_configuration(project_filename), do_timeseries=False)
+
+    up01 = pd.read_parquet(results_dir / "parquet" / "upgrades" / "upgrade=1" / "results_up01.parquet")
+    assert "upgrade_costs.option_01_cost_usd" in up01.columns
+    assert up01["upgrade_costs.option_01_cost_usd"].notna().any()
+
+
+def test_annual_results_are_parquet_only(basic_residential_project_file, mocker):
+    """Every upgrade lands as parquet, no CSVs are written, and the staged copy is cleaned up."""
+    project_filename, results_dir = basic_residential_project_file()
+
+    mocker.patch.object(BuildStockBatchBase, "weather_dir", None)
+    mocker.patch.object(BuildStockBatchBase, "get_dask_client")
+    mocker.patch.object(BuildStockBatchBase, "results_dir", results_dir)
+    bsb = BuildStockBatchBase(project_filename)
+    bsb.process_results()
+
+    results_path = pathlib.Path(results_dir)
+    assert (results_path / "parquet" / "baseline" / "results_up00.parquet").exists()
+    assert (results_path / "parquet" / "upgrades" / "upgrade=1" / "results_up01.parquet").exists()
+    assert not (results_path / "results_csvs").exists()
+    assert list(results_path.rglob("results_up*.csv.gz")) == []
+    # annual_staging is scratch space for splitting the results by upgrade, not an output
+    assert not (results_path / "annual_staging").exists()
