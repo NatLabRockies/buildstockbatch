@@ -118,6 +118,45 @@ def test_upgrade_missing_ts(basic_residential_project_file, mocker, caplog):
     assert record.message == "There are no timeseries files for upgrade1."
 
 
+def test_no_combine_is_not_a_warning(basic_residential_project_file, mocker, caplog):
+    """combine_timeseries: false is a choice, so it must not look like a fault in the log.
+
+    This is the normal raw_timeseries_s3 arrangement: every simulation has already written its own
+    file somewhere else, and nothing is meant to be combined here. A warning on that path sends
+    whoever reads the log hunting for a problem that is not there.
+    """
+    caplog.set_level(logging.INFO, logger="buildstockbatch.postprocessing")
+
+    project_filename, results_dir = basic_residential_project_file({"postprocessing": {"combine_timeseries": False}})
+    mocker.patch.object(BuildStockBatchBase, "weather_dir", None)
+    mocker.patch.object(BuildStockBatchBase, "get_dask_client")
+    mocker.patch.object(BuildStockBatchBase, "results_dir", results_dir)
+    BuildStockBatchBase(project_filename).process_results()
+
+    assert [r.message for r in caplog.records if r.levelname == "WARNING"] == []
+    assert any("combine_timeseries is false" in r.message for r in caplog.records)
+    # The partitioning of timeseries files is not news on a run that writes none.
+    assert not any("will be partitioned by" in r.message for r in caplog.records)
+
+
+def test_combine_with_nothing_to_combine_warns(basic_residential_project_file, mocker, caplog):
+    """A combine that was asked for and found no files anywhere is a broken run, and does warn."""
+    caplog.set_level(logging.WARNING, logger="buildstockbatch.postprocessing")
+
+    project_filename, results_dir = basic_residential_project_file()
+    for upgrade_dir in (pathlib.Path(results_dir) / "simulation_output" / "timeseries").glob("up*"):
+        for filename in upgrade_dir.glob("*.parquet"):
+            os.remove(filename)
+
+    mocker.patch.object(BuildStockBatchBase, "weather_dir", None)
+    mocker.patch.object(BuildStockBatchBase, "get_dask_client")
+    mocker.patch.object(BuildStockBatchBase, "results_dir", results_dir)
+    BuildStockBatchBase(project_filename).process_results()
+
+    messages = [r.message for r in caplog.records if r.levelname == "WARNING"]
+    assert any("timeseries combine was asked for" in m for m in messages), messages
+
+
 def test_publish_annual_results(basic_residential_project_file, mocker):
     """publish_annual_results invokes the resstockpostproc pipeline with the files bsb wrote."""
     project_filename, results_dir = basic_residential_project_file(
