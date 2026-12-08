@@ -511,6 +511,7 @@ def combine_results(fs, results_dir, cfg, do_timeseries=True):
     :param do_timeseries: process timeseries results, defaults to True
     :type do_timeseries: bool, optional
     """
+    pp_cfg = cfg.get("postprocessing") or {}
     sim_output_dir = f"{results_dir}/simulation_output"
     ts_in_dir = f"{sim_output_dir}/timeseries"
     parquet_dir = f"{results_dir}/parquet"
@@ -585,25 +586,39 @@ def combine_results(fs, results_dir, cfg, do_timeseries=True):
             else:
                 logger.info(f"There are no timeseries files for upgrade {Path(upgrade_folder).name}.")
 
-        # Sort the columns
-        all_ts_cols_sorted = ["building_id"] + sorted(x for x in all_ts_cols if x.startswith("time"))
-        all_ts_cols.difference_update(all_ts_cols_sorted)
-        all_ts_cols_sorted.extend(sorted(x for x in all_ts_cols if not x.endswith("]")))
-        all_ts_cols.difference_update(all_ts_cols_sorted)
-        all_ts_cols_sorted.extend(sorted(all_ts_cols))
-        logger.info(f"Got {len(all_ts_cols_sorted)} columns in total")
-        logger.info(f"The columns are: {all_ts_cols_sorted}")
+        if do_timeseries:
+            # Sort the columns
+            all_ts_cols_sorted = ["building_id"] + sorted(x for x in all_ts_cols if x.startswith("time"))
+            all_ts_cols.difference_update(all_ts_cols_sorted)
+            all_ts_cols_sorted.extend(sorted(x for x in all_ts_cols if not x.endswith("]")))
+            all_ts_cols.difference_update(all_ts_cols_sorted)
+            all_ts_cols_sorted.extend(sorted(all_ts_cols))
+            logger.info(f"Got {len(all_ts_cols_sorted)} columns in total")
+            logger.info(f"The columns are: {all_ts_cols_sorted}")
+        else:
+            # Asked to combine, found nothing to combine. That is a broken run, not a choice.
+            logger.warning(f"A timeseries combine was asked for, but {ts_in_dir} holds no files for any upgrade.")
+    elif not pp_cfg.get("combine_timeseries", True):
+        # The caller passes do_timeseries=False both for a project that wants no timeseries at all
+        # and for one that wants the per-simulation files left alone. Neither is a fault, and the
+        # second is the normal raw_timeseries_s3 arrangement, so neither gets a warning.
+        logger.info(
+            "Not combining the timeseries: postprocessing:combine_timeseries is false, so each "
+            "simulation's own file is left for the consumer to read."
+        )
     else:
-        logger.warning("There are no timeseries files for any upgrades.")
+        logger.info("Not combining the timeseries: the workflow was not asked to write any.")
 
     upgrade_list = get_upgrade_list(cfg)
-    partition_columns = cfg.get("postprocessing", {}).get("partition_columns", [])
+    partition_columns = pp_cfg.get("partition_columns", [])
     partition_columns = [c.lower() for c in partition_columns]
     df_partition_columns = [f"build_existing_model.{c}" for c in partition_columns]
+    # Validated even when nothing will be partitioned, so that a typo in the project file is
+    # caught on the run that has it rather than on the first run that combines.
     missing_cols = set(df_partition_columns) - set(all_schema_dict.keys())
     if missing_cols:
         raise ValueError(f"The following partitioning columns are not found in results.json: {missing_cols}")
-    if partition_columns:
+    if partition_columns and do_timeseries:
         logger.info(f"The timeseries files will be partitioned by {partition_columns}.")
 
     logger.info(f"Will postprocess the following upgrades {upgrade_list}")
