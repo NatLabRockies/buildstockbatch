@@ -206,31 +206,62 @@ class DockerBatchBase(BuildStockBatchBase):
             # which stops before bundling custom gems into the image
             stage = "buildstockbatch"
 
-        logger.info(f"Building docker image stage: {stage} from OpenStudio {self.os_version}")
-        # Use the buildx CLI: docker-py's legacy build API can't build linux/amd64 images on
-        # Docker Desktop's containerd image store (e.g. on Apple Silicon).
-        build_cmd = [
-            "docker",
-            "buildx",
-            "build",
-            "--platform",
-            "linux/amd64",
-            "--target",
-            stage,
-            "--build-arg",
-            f"OS_VER={self.os_version}",
-            "--build-arg",
-            f"CLOUD_PLATFORM={platform}",
-            "--progress",
-            "plain",
-            "--load",
-            "--tag",
-            self.docker_image,
-            str(root_path),
-        ]
+        # resstockpostproc is not on PyPI; bundle the project's postprocessing/ so publish_annual_results works.
+        # Only for ResStock: ComStock checkouts also have a postprocessing/ (comstockpostproc), which must not
+        # be installed, so ComStock image builds stay exactly as before.
+        local_postproc = pathlib.Path(self.buildstock_dir, "postprocessing")
         build_image_log = os.path.join(local_log_dir, "build_image.log")
-        with open(build_image_log, "w", encoding="utf-8") as f_out:
-            proc = subprocess.run(build_cmd, stdout=f_out, stderr=subprocess.STDOUT, text=True)
+        # Stage outside the repo: per-build isolation, without changing the `COPY .` layer. Always pass the
+        # context, empty when there is nothing to bundle: BuildKit can reuse a populated COPY layer for the
+        # Dockerfile's empty scratch default, which would put resstockpostproc into ComStock images.
+        resstock_src = pathlib.Path(tempfile.mkdtemp(prefix="resstock-src-"))
+        resstock_ctx = resstock_src / "postprocessing"
+        try:
+            if (local_postproc / "resstockpostproc").is_dir():
+                # The root .dockerignore only matches top-level names, so drop local secrets, venvs and build
+                # leftovers here; they would otherwise ship in the image pushed to the registry.
+                shutil.copytree(
+                    local_postproc,
+                    resstock_ctx,
+                    ignore=shutil.ignore_patterns(
+                        ".env", ".venv", "venv", ".git", "build", "*.egg-info", "__pycache__", ".pytest_cache"
+                    ),
+                )
+                logger.info(f"Bundling resstockpostproc from {local_postproc}")
+            else:
+                resstock_ctx.mkdir()
+                logger.info(
+                    f"No ResStock postprocessing in {self.buildstock_dir}; the image will not include resstockpostproc."
+                )
+
+            logger.info(f"Building docker image stage: {stage} from OpenStudio {self.os_version}")
+            # Use the buildx CLI: docker-py's legacy build API can't build linux/amd64 images on
+            # Docker Desktop's containerd image store (e.g. on Apple Silicon).
+            build_cmd = [
+                "docker",
+                "buildx",
+                "build",
+                "--platform",
+                "linux/amd64",
+                "--target",
+                stage,
+                "--build-arg",
+                f"OS_VER={self.os_version}",
+                "--build-arg",
+                f"CLOUD_PLATFORM={platform}",
+                "--build-context",
+                f"resstock={resstock_ctx}",
+                "--progress",
+                "plain",
+                "--load",
+                "--tag",
+                self.docker_image,
+                str(root_path),
+            ]
+            with open(build_image_log, "w", encoding="utf-8") as f_out:
+                proc = subprocess.run(build_cmd, stdout=f_out, stderr=subprocess.STDOUT, text=True)
+        finally:
+            shutil.rmtree(resstock_src, ignore_errors=True)
         if proc.returncode != 0:
             with open(build_image_log, encoding="utf-8", errors="replace") as f_in:
                 for line in f_in.readlines()[-50:]:
