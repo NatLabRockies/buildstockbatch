@@ -186,6 +186,24 @@ the Kestrel supercomputer.
     *  ``parquet_memory_mb``: The size (in MB) of the combined parquet file in
        memory. Default is 1000.
 
+*  ``publication``: kestrel configuration for the job ``--publishannualonly``
+   submits. There is no ``n_workers`` or ``n_procs`` here: the publication
+   pipeline is a single polars process, not a dask cluster, so this is always a
+   one-node job. Its throughput knob is
+   ``postprocessing.publication.write_workers``. The job requests no local
+   scratch and names no partition, since it reads and writes Lustre or S3 and
+   never uses local disk; slurm routes it on the time and memory below.
+
+    *  ``time``: Maximum time in minutes to allocate to the publication job.
+       The default is 4 hours. Publishing has not yet been measured at
+       production scale, so set this explicitly for a large run.
+    *  ``node_memory_mb``: The memory (in MB) to request for the kestrel node.
+       The default is 246000, a standard node. The pipeline holds the
+       simulation outputs resident (a few GB) and assembles one geography at a
+       time, the largest of which is around 10 GB, times ``write_workers``.
+       Asking for more than a standard node holds will land the job on a
+       bigmem node, since no partition is named.
+
 .. _aws-config:
 
 AWS Configuration
@@ -402,10 +420,41 @@ The configuration options for postprocessing and AWS upload are:
       partitioned group files under ``parquet/timeseries``. Set it to ``false`` when the consumer
       reads the per-building files instead. Default is ``true``.
 
-    * ``publish_annual_results``: (optional, bool) When set to ``true``, additional processed annual results will be generated
-      in both CSV and Parquet formats. For residential projects, this functionality uses the ``resstockpostproc`` module's
-      publishing functions to transform the data. The processed results are stored in a ``results_csvs_pub`` directory and
-      a ``pub_annual`` subdirectory within the parquet directory. Default is ``false``.
+    * ``publish_annual_results``: (optional, bool) When set to ``true``, postprocessing ends by
+      generating additional processed annual results in both CSV and Parquet formats. For
+      residential projects, this functionality uses the ``resstockpostproc`` module's publishing
+      functions to transform the data. The output goes to ``publication.output_dir``, which
+      defaults to a ``publication`` directory beside ``parquet``. Default is ``false``.
+
+      Publishing can also be run on its own, after postprocessing has finished, with the
+      ``--publishannualonly`` flag. That flag publishes whether or not this option is set, so a
+      run that wants the two fully separated leaves this ``false`` and publishes afterwards.
+
+    * ``publication``: (optional) options for the publication pipeline. Anything left out keeps
+      ``resstockpostproc``'s own default.
+
+        * ``output_dir``: Local path or ``s3://`` URI for the published tree. Defaults to a
+          ``publication`` directory beside ``parquet``.
+        * ``sampling_region_version``: Which ``sampling_regions_<version>.json`` the stratified
+          allocation joins the housing unit catalogue on. **It has to be the version the sample
+          was drawn with.** The allocation matches catalogue rows to simulated buildings on
+          ``in.sampling_region_id``; join it against a different version and the two sets of
+          region ids are disjoint, so every row misses and the publication is rejected after
+          doing the whole allocation first. ``resstockpostproc`` has a default, but it follows
+          whichever version is current rather than whichever version produced this run, so pin
+          it here for any run you expect to republish later.
+        * ``null_building_threshold``: Fraction of catalogue rows allowed to match no building
+          before the run is rejected. The unmatched rows are written to
+          ``allocation_miss_report.parquet`` either way, so raise this only once you have looked
+          at that file and know why they missed.
+        * ``seed``: Seed for the random building-to-geography allocation, so identical inputs
+          produce an identical publication.
+        * ``write_workers``: Threads writing the geographic exports. This is the pipeline's only
+          parallelism knob; it is a thread pool over geographies, so memory rather than cores is
+          what limits it.
+        * ``slice_rows``: Rows per slice when writing publication files.
+        * ``rename_upgrades``: Path to a ``rename_upgrades.json`` mapping the upgrade names in
+          this project file to published names.
 
     * ``aws``: (optional) configuration related to uploading to and managing
       data in amazon web services. For this to work, please `configure aws`_.

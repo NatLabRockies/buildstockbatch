@@ -192,6 +192,43 @@ def test_publish_annual_results(basic_residential_project_file, mocker):
     assert not (results_path / "results_csvs_pub").exists()
     assert not (results_path / "parquet" / "pub_annual").exists()
 
+    # Unconfigured knobs are left to the pipeline's own defaults rather than pinned here
+    assert "sampling_region_version" not in kwargs
+    assert "null_building_threshold" not in kwargs
+    assert "write_workers" not in kwargs
+
+
+def test_publish_annual_results_passes_the_allocation_knobs(basic_residential_project_file, mocker):
+    """The sample's region version reaches the allocation.
+
+    The stratified allocation joins the ACS catalogue to the sample on in.sampling_region_id.
+    resstockpostproc defaults to whichever sampling_regions_<version>.json is current, not to
+    whichever one this run was sampled with, so a run on any other version has to say so or
+    every catalogue row misses.
+    """
+    project_filename, results_dir = basic_residential_project_file(
+        {
+            "schema_version": "0.6",
+            "postprocessing": {
+                "publish_annual_results": True,
+                "publication": {"sampling_region_version": "v6", "null_building_threshold": 0.02},
+            },
+        }
+    )
+
+    mocker.patch.object(BuildStockBatchBase, "weather_dir", None)
+    mocker.patch.object(BuildStockBatchBase, "get_dask_client")
+    mocker.patch.object(BuildStockBatchBase, "results_dir", results_dir)
+    mock_pipeline = mocker.MagicMock()
+    mocker.patch.object(postprocessing, "get_annual_publishing_pipeline", return_value=mock_pipeline)
+    mocker.patch.object(postprocessing, "_missing_quota_publication_columns", return_value=[])
+
+    BuildStockBatchBase(project_filename).process_results()
+
+    _, kwargs = mock_pipeline.call_args
+    assert kwargs["sampling_region_version"] == "v6"
+    assert kwargs["null_building_threshold"] == 0.02
+
 
 def test_publish_annual_results_skips_when_quota_columns_missing(basic_residential_project_file, mocker, caplog):
     """Missing quota-required columns produce a warning and skip publication only."""
@@ -286,6 +323,80 @@ def test_validate_publish_annual_results_unsupported_sampler(basic_residential_p
     )
     with pytest.raises(ValidationError, match="not supported by publish_annual_results"):
         BuildStockBatchBase.validate_publish_annual_results(project_filename)
+
+
+def test_validate_publish_annual_results_force(basic_residential_project_file, mocker):
+    """--publishannualonly publishes with the config flag off, so its checks must still run."""
+    mocker.patch("importlib.util.find_spec", return_value=object())
+    project_filename, _ = basic_residential_project_file(
+        {"schema_version": "0.6", "sampler": {"type": "commercial_sobol", "args": {}}}
+    )
+    # Without force the config flag is off, so validation is a no-op
+    assert BuildStockBatchBase.validate_publish_annual_results(project_filename)
+    with pytest.raises(ValidationError, match="not supported by publish_annual_results"):
+        BuildStockBatchBase.validate_publish_annual_results(project_filename, force=True)
+
+
+def _mock_publication_pipeline(mocker, results_dir):
+    """Patch out everything publish_annual_results would reach outside bsb."""
+    mocker.patch.object(BuildStockBatchBase, "weather_dir", None)
+    mocker.patch.object(BuildStockBatchBase, "get_dask_client")
+    mocker.patch.object(BuildStockBatchBase, "results_dir", results_dir)
+    mocker.patch.object(postprocessing, "_missing_quota_publication_columns", return_value=[])
+    return mocker.patch.object(postprocessing, "get_annual_publishing_pipeline", return_value=mocker.MagicMock())
+
+
+def test_combine_results_does_not_publish(basic_residential_project_file, mocker):
+    """Publishing is a step of process_results now, not the tail of the combine."""
+    project_filename, results_dir = basic_residential_project_file(
+        {"schema_version": "0.6", "postprocessing": {"publish_annual_results": True}}
+    )
+    mock_get_pipeline = _mock_publication_pipeline(mocker, results_dir)
+
+    cfg = get_project_configuration(project_filename)
+    postprocessing.combine_results(LocalFileSystem(), results_dir, cfg, do_timeseries=False)
+
+    mock_get_pipeline.assert_not_called()
+
+
+def test_publish_only_runs_nothing_else(basic_residential_project_file, mocker):
+    """publish_only publishes and does not combine, upload or clean up."""
+    project_filename, results_dir = basic_residential_project_file(
+        {
+            "schema_version": "0.6",
+            "postprocessing": {
+                "publish_annual_results": True,
+                "aws": {"s3": {"bucket": "testbucket", "prefix": "testprefix"}},
+            },
+        }
+    )
+    mock_get_pipeline = _mock_publication_pipeline(mocker, results_dir)
+    mock_combine = mocker.patch.object(postprocessing, "combine_results")
+    mock_upload = mocker.patch.object(BuildStockBatchBase, "upload_results")
+    mock_remove = mocker.patch.object(postprocessing, "remove_intermediate_files")
+
+    BuildStockBatchBase(project_filename).process_results(publish_only=True)
+
+    assert mock_get_pipeline.return_value.call_count == 1
+    mock_combine.assert_not_called()
+    mock_upload.assert_not_called()
+    mock_remove.assert_not_called()
+
+
+def test_publish_only_ignores_the_config_flag(basic_residential_project_file, mocker):
+    """--publishannualonly publishes even when postprocessing:publish_annual_results is off,
+    which is what lets a project keep postprocessing and publishing apart."""
+    project_filename, results_dir = basic_residential_project_file({"schema_version": "0.6"})
+    mock_get_pipeline = _mock_publication_pipeline(mocker, results_dir)
+    mocker.patch.object(postprocessing, "combine_results")
+
+    bsb = BuildStockBatchBase(project_filename)
+    # A normal run with the flag off publishes nothing ...
+    bsb.process_results()
+    mock_get_pipeline.return_value.assert_not_called()
+    # ... but asking for it explicitly does
+    bsb.process_results(publish_only=True)
+    assert mock_get_pipeline.return_value.call_count == 1
 
 
 def test_validate_publish_annual_results_missing_package(basic_residential_project_file, mocker):

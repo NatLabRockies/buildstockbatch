@@ -83,6 +83,7 @@ hpc-spec:
   minutes_per_sim: num(min=0.05, max=480, required=True)
   n_jobs: int(required=False)
   postprocessing: include('hpc-postprocessing-spec', required=False)
+  publication: include('hpc-publication-spec', required=False)
   sampling: include('sampling-spec', required=False)
 
 hpc-postprocessing-spec:
@@ -91,6 +92,13 @@ hpc-postprocessing-spec:
   node_memory_mb: int(min=85248, max=751616, required=False)
   n_procs: int(min=1, max=36, required=False)
   parquet_memory_mb: int(min=100, max=4096, required=False)
+
+# Resources for the single-node job --publishannualonly submits. There is no n_workers or
+# n_procs here because the publication pipeline is polars, not dask; its throughput knob is
+# postprocessing:publication:write_workers.
+hpc-publication-spec:
+  time: int(required=True)
+  node_memory_mb: int(min=85248, max=751616, required=False)
 
 
 sampler-spec:
@@ -169,6 +177,11 @@ publication-spec:
   slice_rows: int(min=1, required=False)  # Rows per slice when writing publication files
   seed: int(required=False)  # Seed for the random building-to-geography allocation (stratified sampler)
   rename_upgrades: str(required=False)  # Path to a rename_upgrades.json mapping YML upgrade names to published names
+  # Which sampling_regions_<version>.json the stratified allocation joins on. It must be the
+  # version the sample was drawn with, or almost every catalogue row finds no building.
+  sampling_region_version: str(required=False)
+  # Fraction of catalogue rows allowed to find no building before the run is rejected
+  null_building_threshold: num(min=0, max=1, required=False)
 
 aws-postprocessing-spec:
   region_name: str(required=False)
