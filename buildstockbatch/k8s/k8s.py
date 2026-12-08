@@ -41,7 +41,7 @@ from buildstockbatch.utils import get_project_configuration, log_error_details
 logger = logging.getLogger(__name__)
 
 # Leaves room for the "-pp" suffix of the postprocessing Job within the 63-character name limit.
-JOB_IDENTIFIER_RE = r"^[a-z]([a-z0-9-]{0,48}[a-z0-9])?$"
+JOB_IDENTIFIER_RE = r"^[a-z]([a-z0-9-]{0,48}[a-z0-9])?\Z"
 CONTAINER_SIM_DIR = pathlib.Path("/var/simdata/openstudio")
 
 

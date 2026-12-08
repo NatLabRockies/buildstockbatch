@@ -172,7 +172,7 @@ class GcpBatch(DockerBatchBase):
         if job_identifier:
             assert len(job_identifier) <= 60, "Job identifier must be no longer than 60 characters."
             assert re.match(
-                "^[a-z]([a-z0-9-]{0,58}[a-z0-9])?$", job_identifier
+                r"^[a-z]([a-z0-9-]{0,58}[a-z0-9])?\Z", job_identifier
             ), "Job identifer must start with a letter and contain only lowercase letters, numbers, and hyphens."
             self.job_identifier = job_identifier
         else:
