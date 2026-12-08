@@ -96,7 +96,7 @@ class K8sBatch(DockerBatchBase):
 
     @property
     def docker_image(self):
-        return "nrel/buildstockbatch"
+        return "nrel/buildstockbatch-crop"
 
     @property
     def image_uri(self):

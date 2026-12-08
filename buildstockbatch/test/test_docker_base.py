@@ -417,3 +417,18 @@ def test_build_image_list_gems_container_error_without_stderr(tmp_path, mocker):
 
     with pytest.raises(docker_base.docker.errors.ContainerError):
         dbb.build_image("aws")
+
+
+@pytest.mark.parametrize(
+    "module,cls",
+    [
+        ("buildstockbatch.aws.aws", "AwsBatch"),
+        ("buildstockbatch.gcp.gcp", "GcpBatch"),
+        ("buildstockbatch.k8s.k8s", "K8sBatch"),
+    ],
+)
+def test_cloud_backends_use_crop_local_image_tag(module, cls):
+    """CROP builds use their own local tag, so they never overwrite the nrel/buildstockbatch image used for ComStock."""
+    # importorskip: an `install.sh aws` env lacks the gcp/k8s extras.
+    backend = getattr(pytest.importorskip(module), cls)
+    assert backend.docker_image.fget(None) == "nrel/buildstockbatch-crop"

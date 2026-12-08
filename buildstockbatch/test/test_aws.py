@@ -1,6 +1,9 @@
 import logging
 import os
 from unittest.mock import MagicMock, PropertyMock
+import boto3
+from botocore.stub import Stubber
+import pytest
 import yaml
 
 from buildstockbatch.aws import aws as aws_mod
@@ -114,3 +117,26 @@ def test_process_results_uses_docker_log_config(tmp_path, mocker):
     batch.docker_client.containers.run.assert_called_once()
     assert batch.docker_client.containers.run.call_args.kwargs["log_config"] == DOCKER_LOG_CONFIG
     container.logs.assert_called_once_with(stream=True)
+
+
+@pytest.mark.parametrize("case", ["exists", "missing", "created_concurrently"])
+def test_container_repo_is_nrel_buildstockbatch(case):
+    """The ECR repo is looked up by name (so accounts with >100 repos work) and created only if missing."""
+    ecr = boto3.client("ecr", region_name="us-west-2", aws_access_key_id="x", aws_secret_access_key="x")
+    by_name = {"repositoryNames": ["nrel/buildstockbatch"]}
+    repo = {"repositoryName": "nrel/buildstockbatch", "repositoryUri": "123.dkr.ecr/nrel/buildstockbatch"}
+    with Stubber(ecr) as stub:
+        if case == "exists":
+            stub.add_response("describe_repositories", {"repositories": [repo]}, by_name)
+        else:
+            stub.add_client_error("describe_repositories", "RepositoryNotFoundException", expected_params=by_name)
+            create = {"repositoryName": "nrel/buildstockbatch"}
+            if case == "missing":
+                stub.add_response("create_repository", {"repository": repo}, create)
+            else:
+                stub.add_client_error("create_repository", "RepositoryAlreadyExistsException", expected_params=create)
+                stub.add_response("describe_repositories", {"repositories": [repo]}, by_name)
+        batch = AwsBatch.__new__(AwsBatch)
+        batch.ecr = ecr
+        assert batch.container_repo == repo
+        stub.assert_no_pending_responses()
