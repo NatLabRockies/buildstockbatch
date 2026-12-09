@@ -375,8 +375,10 @@ class BuildStockBatchBase(object):
                 ahead = start.dt.year > sim_year
                 if ahead.any():
                     start = start.mask(ahead, start - pd.DateOffset(years=1))
-                tsdf["timestamp"] = (start + timestep).astype("datetime64[s]")
-                tsdf.drop(columns=actual_time_cols, inplace=True)
+                # Concatenate rather than insert: pandas 3 read_csv leaves one block per column, and
+                # inserting into a frame with more than 100 blocks raises a PerformanceWarning.
+                timestamp = (start + timestep).astype("datetime64[s]").rename("timestamp")
+                tsdf = pd.concat([tsdf.drop(columns=actual_time_cols), timestamp], axis=1)
             else:
                 # Legacy enduse_timeseries.csv has no TimeUTC to shift from; leave its time
                 # columns alone rather than inventing a timestamp with different semantics.
