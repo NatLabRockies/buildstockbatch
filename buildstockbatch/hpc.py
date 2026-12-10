@@ -14,7 +14,6 @@ import argparse
 from dask.distributed import Client
 import datetime as dt
 from fsspec.implementations.local import LocalFileSystem
-import gzip
 import itertools
 from joblib import delayed, Parallel
 import json
@@ -33,7 +32,12 @@ import tempfile
 import time
 import csv
 
-from buildstockbatch.base import BuildStockBatchBase, SimulationExists
+from buildstockbatch.base import (
+    TIMESERIES_COLUMNS_KEY,
+    BuildStockBatchBase,
+    SimulationExists,
+    timeseries_destination,
+)
 from buildstockbatch.utils import (
     log_error_details,
     get_error_details,
@@ -291,12 +295,23 @@ class SlurmBatch(BuildStockBatchBase):
         logger.info("Waiting 60s to allow pkill to finish and release all files")
         time.sleep(60)
 
-        # Save the aggregated dpouts as a json file
+        # Fold this job's timeseries column lists into one and record it beside the raw files.
+        # The key has to come off every dpout before they are written: read_results_json() turns
+        # the list of dpouts into a DataFrame, and a column holding a 170-element list per row
+        # would be both meaningless and large.
+        ts_columns = set()
+        for dpout in dpouts:
+            cols = dpout.pop(TIMESERIES_COLUMNS_KEY, None)
+            if cols:
+                ts_columns.update(cols)
+        if ts_columns:
+            ts_fs, ts_dir, _ = timeseries_destination(self.cfg, self.output_dir)
+            logger.info(f"Recording {len(ts_columns)} timeseries columns written by job {job_array_number}")
+            postprocessing.write_timeseries_columns(ts_fs, ts_dir, job_array_number, ts_columns)
+
+        # Save the aggregated dpouts as a single parquet file for this job
         lustre_sim_out_dir = pathlib.Path(self.results_dir) / "simulation_output"
-        results_json = lustre_sim_out_dir / f"results_job{job_array_number}.json.gz"
-        logger.info(f"Writing results to {results_json}")
-        with gzip.open(results_json, "wt", encoding="utf-8") as f:
-            json.dump(dpouts, f)
+        postprocessing.write_job_results(LocalFileSystem(), str(lustre_sim_out_dir), job_array_number, dpouts)
 
         # Compress simulation results
         if self.cfg.get("max_minutes_per_sim") is not None:
@@ -346,6 +361,7 @@ class SlurmBatch(BuildStockBatchBase):
     def run_building(cls, output_dir, cfg, n_datapoints, i, upgrade_idx=None):
         fs = LocalFileSystem()
         upgrade_id = 0 if upgrade_idx is None else upgrade_idx + 1
+        timeseries_columns = None
 
         try:
             sim_id, sim_dir = cls.make_sim_dir(i, upgrade_idx, os.path.join(cls.local_output_dir, "simulation_output"))
@@ -463,16 +479,23 @@ class SlurmBatch(BuildStockBatchBase):
                                 pass
 
                         # Clean up simulation directory
-                        cls.cleanup_sim_dir(
+                        ts_fs, ts_dir, key_buckets = timeseries_destination(cfg, output_dir)
+                        timeseries_columns = cls.cleanup_sim_dir(
                             sim_dir,
-                            fs,
-                            f"{output_dir}/results/simulation_output/timeseries",
+                            ts_fs,
+                            ts_dir,
                             upgrade_id,
                             i,
+                            key_buckets=key_buckets,
                         )
 
         reporting_measures = cls.get_reporting_measures(cfg)
         dpout = postprocessing.read_simulation_outputs(fs, reporting_measures, sim_dir, upgrade_id, i)
+        if timeseries_columns is not None and (cfg.get("postprocessing") or {}).get("raw_timeseries_s3"):
+            # Carried back to run_job_batch, which folds the job's lists into one and strips this
+            # key before the dpouts are written out. Only the raw-timeseries path needs it: the
+            # combine reads the superset off the files it is already opening.
+            dpout[TIMESERIES_COLUMNS_KEY] = timeseries_columns
         return dpout
 
     @staticmethod
@@ -609,7 +632,7 @@ class SlurmBatch(BuildStockBatchBase):
         # Throw an error if the files already exist.
 
         if not (upload_only or continue_upload):
-            for subdir in ("parquet", "results_csvs"):
+            for subdir in ("parquet", "annual_staging"):
                 subdirpath = pathlib.Path(self.output_dir, "results", subdir)
                 if subdirpath.exists():
                     raise FileExistsError(
@@ -663,6 +686,84 @@ class SlurmBatch(BuildStockBatchBase):
 
         if after_jobids:
             args.insert(4, "--dependency=afterany:{}".format(":".join(after_jobids)))
+
+        if os.environ.get("SLURM_JOB_QOS"):
+            args.insert(-1, "--qos={}".format(os.environ.get("SLURM_JOB_QOS")))
+        elif hipri:
+            args.insert(-1, "--qos=high")
+
+        env = {}
+        env.update(os.environ)
+        env.update(env_export)
+        resp = subprocess.run(
+            args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=env,
+            encoding="utf-8",
+            cwd=self.output_dir,
+        )
+        for line in resp.stdout.split("\n"):
+            logger.debug("sbatch: {}".format(line))
+
+    def queue_publish_annual_results(self, hipri=False):
+        """Queue a job that only runs publish_annual_results against an existing parquet tree.
+
+        Deliberately not the heterogeneous job queue_post_processing submits. The publication
+        pipeline is polars with its own thread pool, not dask, so a scheduler and a pack group
+        of worker nodes would sit idle for the whole run. This is one node, sized for a single
+        process that holds the simulation outputs resident and assembles one geography at a
+        time.
+
+        It also asks for no local scratch and names no partition. The other jobs take
+        --partition=nvme and --tmp because dask workers spill to $LOCAL_SCRATCH, and only 256
+        Kestrel nodes have those drives; the publication pipeline reads and writes Lustre or S3
+        and never touches local disk, so holding one of them back would be waste. Leaving the
+        partition unset lets Slurm route on the walltime and memory asked for, which also means
+        a node_memory_mb larger than a standard node finds a bigmem one by itself, and that a
+        long publication is not capped by the nvme partition's limit.
+        """
+        hpc_cfg = self.cfg[self.HPC_NAME]
+        account = hpc_cfg["account"]
+        pub_cfg = hpc_cfg.get("publication", {})
+        walltime = pub_cfg.get("time", self.DEFAULT_PUBLICATION_TIME)
+        memory = pub_cfg.get("node_memory_mb", self.DEFAULT_POSTPROCESSING_NODE_MEMORY_MB)
+
+        parquet_dir = pathlib.Path(self.output_dir, "results", "parquet")
+        if not parquet_dir.exists():
+            raise FileNotFoundError(
+                f"{parquet_dir} does not exist, so there are no annual results to publish. "
+                "Run postprocessing before --publishannualonly."
+            )
+
+        print(f"Submitting a single-node publication job with {memory}MB of memory.")
+
+        # Move the old log aside to make way for the new one
+        logpath = pathlib.Path(self.output_dir, "publish_annual.out")
+        if logpath.exists():
+            last_mod_date = dt.datetime.fromtimestamp(os.path.getmtime(logpath))
+            shutil.move(logpath, logpath.parent / f"{logpath.stem}_{last_mod_date:%Y%m%d%H%M}{logpath.suffix}")
+
+        env_export = {
+            "PROJECTFILE": self.project_filename,
+            "OUT_DIR": self.output_dir,
+            "MEMORY": str(memory),
+        }
+        env_export.update(self._queue_jobs_env_vars())
+        here = os.path.dirname(os.path.abspath(__file__))
+        hpc_publish_sh = os.path.join(here, f"{self.HPC_NAME}_publish_annual.sh")
+
+        args = [
+            "sbatch",
+            "--account={}".format(account),
+            "--time={}".format(walltime),
+            "--mem={}".format(memory),
+            "--nodes=1",
+            "--export={}".format(",".join(env_export.keys())),
+            "--job-name=bstkpub",
+            "--output=publish_annual.out",
+            hpc_publish_sh,
+        ]
 
         if os.environ.get("SLURM_JOB_QOS"):
             args.insert(-1, "--qos={}".format(os.environ.get("SLURM_JOB_QOS")))
@@ -751,15 +852,20 @@ class SlurmBatch(BuildStockBatchBase):
                 )
 
             # Delete simulation results for jobs we're about to rerun
+            sim_output_path = results_path / "simulation_output"
             files_to_delete = [
-                f"simulations_job{job_array_id}.tar.gz",
-                f"results_job{job_array_id}.json.gz",
+                sim_output_path / f"simulations_job{job_array_id}.tar.gz",
+                sim_output_path / postprocessing.RESULTS_PARQUET_DIR / f"results_job{job_array_id}.parquet",
+                sim_output_path / f"results_job{job_array_id}.json.gz",
             ]
-            for filename in files_to_delete:
-                (results_path / "simulation_output" / filename).unlink(missing_ok=True)
+            for filepath in files_to_delete:
+                filepath.unlink(missing_ok=True)
 
         # Clear out postprocessed data so we can start from a clean slate
-        dirs_to_delete = [results_path / "results_csvs", results_path / "parquet"]
+        dirs_to_delete = [
+            results_path / "parquet",
+            results_path / "annual_staging",
+        ]
         for x in dirs_to_delete:
             if x.exists():
                 shutil.rmtree(x)
@@ -777,6 +883,10 @@ class KestrelBatch(SlurmBatch):
     DEFAULT_NODE_MEMORY_MB = 246000  # Standard node on Kestrel as of 6/3/2024 HPC email
     DEFAULT_POSTPROCESSING_N_PROCS = 52
     DEFAULT_POSTPROCESSING_N_WORKERS = 2
+    # A guess. publish_annual_results has never run on Kestrel, and the only measurement is a
+    # laptop at write_workers: 8, where a 1k-building test took 34-40 minutes an upgrade. Set
+    # kestrel:publication:time once this has been measured at scale.
+    DEFAULT_PUBLICATION_TIME = "4:00:00"
 
     @classmethod
     def validate_output_directory_kestrel(cls, project_file):
@@ -880,6 +990,13 @@ def user_cli(Batch: SlurmBatch, argv: list):
     )
     group.add_argument("--samplingonly", help="Run the sampling only.", action="store_true")
     group.add_argument("--rerun_failed", help="Rerun the failed jobs", action="store_true")
+    group.add_argument(
+        "--publishannualonly",
+        help="Only publish the annual results, useful when postprocessing is already done."
+        " Queues a single-node job, since the publication pipeline does not use dask. Runs"
+        " regardless of the postprocessing:publish_annual_results flag in the yaml.",
+        action="store_true",
+    )
 
     # parse CLI arguments
     args = parser.parse_args(argv)
@@ -900,6 +1017,15 @@ def user_cli(Batch: SlurmBatch, argv: list):
         batch.queue_post_processing(upload_only=args.uploadonly, hipri=args.hipri, continue_upload=args.continue_upload)
         return
 
+    if args.publishannualonly:
+        # validate_project ran above, but its publication checks do nothing unless
+        # postprocessing:publish_annual_results is set. This flag publishes either way, so run
+        # them with force=True: better to fail now than after the sbatch queue wait.
+        Batch.validate_publish_annual_results(project_filename, force=True)
+        batch = Batch(project_filename)
+        batch.queue_publish_annual_results(hipri=args.hipri)
+        return
+
     if args.rerun_failed:
         batch = Batch(project_filename)
         batch.rerun_failed_jobs(hipri=args.hipri)
@@ -914,12 +1040,13 @@ def user_cli(Batch: SlurmBatch, argv: list):
 def main():
     """
     Determines which piece of work is to be run right now, on this process, on
-    this node. There are four types of work that may need to be done:
+    this node. There are five types of work that may need to be done:
 
     - initialization, sampling, and queuing other work (job_array_number == 0)
     - run a batch of simulations (job_array_number > 0)
     - post-process results (job_array_number == 0 and POSTPROCESS)
     - upload results to Athena (job_array_number == 0 and POSTPROCESS and UPLOADONLY)
+    - publish the annual results (job_array_number == 0 and PUBLISHANNUAL)
 
     The context for the work is deinfed by the project_filename (project .yml file),
     which is used to initialize an KestrelBatch object.
@@ -945,11 +1072,17 @@ def main():
     continue_upload = get_bool_env_var("CONTINUE_UPLOAD")
     measures_only = get_bool_env_var("MEASURESONLY")
     sampling_only = get_bool_env_var("SAMPLINGONLY")
+    publish_annual = get_bool_env_var("PUBLISHANNUAL")
     if job_array_number:
         # if job array number is non-zero, run the batch job
         # Simulation should not be scheduled for sampling only
         assert not sampling_only
         batch.run_job_batch(job_array_number)
+    elif publish_annual:
+        logger.debug("Starting annual results publication")
+        # kestrel_publish_annual.sh starts no dask scheduler or workers, because the
+        # publication pipeline is polars and would not use them.
+        batch.process_results(publish_only=True, use_dask_cluster=False)
     elif post_process:
         logger.debug("Starting postprocessing")
         # else, we might be in a post-processing step

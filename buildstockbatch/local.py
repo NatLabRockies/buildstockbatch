@@ -17,7 +17,6 @@ import datetime as dt
 import docker
 import functools
 from fsspec.implementations.local import LocalFileSystem
-import gzip
 import itertools
 from joblib import Parallel, delayed
 import json
@@ -114,6 +113,12 @@ class LocalBatch(BuildStockBatchBase):
             (resources_path / "hpxml-measures").symlink_to(hpxml_measures_path, target_is_directory=True)
         else:
             resources_path = None
+        # samplers_path = buildstock_path / "samplers"
+        # if samplers_path.exists():
+        # sampler_path = sim_path / "samplers"
+        # (sampler_path).symlink_to(samplers_path, target_is_directory=True)
+        # else:
+        # sampler_path = None
         custom_gems_path = buildstock_path / ".custom_gems"
         if custom_gems_path.exists():
             gems_path = sim_path / ".custom_gems"
@@ -205,6 +210,8 @@ class LocalBatch(BuildStockBatchBase):
                 if resources_path:
                     (resources_path / "hpxml-measures").unlink()
                     resources_path.rmdir()
+                # if sampler_path:
+                # sampler_path.unlink()
                 if gems_path:
                     gems_path.unlink()
 
@@ -218,6 +225,7 @@ class LocalBatch(BuildStockBatchBase):
                     upgrade_id,
                     i,
                     low_disk=low_disk,
+                    keep_timeseries_csv=True,
                 )
                 return dpout
 
@@ -274,9 +282,7 @@ class LocalBatch(BuildStockBatchBase):
 
         sim_out_path = pathlib.Path(self.results_dir, "simulation_output")
 
-        results_job_json_filename = sim_out_path / "results_job0.json.gz"
-        with gzip.open(results_job_json_filename, "wt", encoding="utf-8") as f:
-            json.dump(dpouts, f)
+        postprocessing.write_job_results(LocalFileSystem(), str(sim_out_path), 0, dpouts)
         del dpouts
 
         if low_disk:
@@ -490,6 +496,12 @@ def main():
         action="store_true",
     )
     group.add_argument("--samplingonly", help="Run the sampling only.", action="store_true")
+    group.add_argument(
+        "--publishannualonly",
+        help="Only publish the annual results, useful when postprocessing is already done."
+        " Runs regardless of the postprocessing:publish_annual_results flag in the yaml.",
+        action="store_true",
+    )
     args = parser.parse_args()
     if not os.path.isfile(args.project_filename):
         raise FileNotFoundError(f"The project file {args.project_filename} doesn't exist")
@@ -498,8 +510,15 @@ def main():
     LocalBatch.validate_project(args.project_filename)
     if args.validateonly:
         return
+    # validate_project ran above, but its publication checks do nothing unless
+    # postprocessing:publish_annual_results is set. This flag publishes either way, so run
+    # them with force=True.
+    if args.publishannualonly:
+        LocalBatch.validate_publish_annual_results(args.project_filename, force=True)
     batch = LocalBatch(args.project_filename)
-    if not (args.postprocessonly or args.uploadonly or args.validateonly or args.continue_upload):
+    if not (
+        args.postprocessonly or args.uploadonly or args.validateonly or args.continue_upload or args.publishannualonly
+    ):
         batch.run_batch(
             n_jobs=args.j,
             measures_only=args.measures_only,
@@ -508,7 +527,11 @@ def main():
         )
     if args.measures_only or args.samplingonly:
         return
-    if args.uploadonly:
+    if args.publishannualonly:
+        # The publication pipeline is polars, not dask, so a cluster would only compete with
+        # it for the memory it needs.
+        batch.process_results(publish_only=True, use_dask_cluster=False)
+    elif args.uploadonly:
         batch.process_results(skip_combine=True)
     elif args.continue_upload:
         batch.process_results(skip_combine=True, continue_upload=True)

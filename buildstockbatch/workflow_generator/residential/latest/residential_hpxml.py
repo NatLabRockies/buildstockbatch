@@ -56,6 +56,14 @@ class ResidentialHpxmlWorkflowGenerator(WorkflowGeneratorBase):
                 raise ValidationError(
                     f"Emissions scenario '{scenario['scenario_name']}' must specify exactly one of elec_folder or elec_value."
                 )
+            # The scenario name becomes one level of a timeseries column name, and the levels are
+            # separated by ": " (base.cleanup_sim_dir). A colon in the name would add a level that
+            # is not there, and the misparse would only show up 20 hours into a run.
+            if ":" in scenario["scenario_name"]:
+                raise ValidationError(
+                    f"Emissions scenario '{scenario['scenario_name']}' must not contain a colon: the name becomes "
+                    "part of a timeseries column name, whose levels are separated by ': '."
+                )
         return self.validate_measures_and_arguments()
 
     def reporting_measures(self):
@@ -163,9 +171,13 @@ class ResidentialHpxmlWorkflowGenerator(WorkflowGeneratorBase):
             {
                 "building_id": building_id,
                 "project_directory": self.cfg["project_directory"],
-                "sample_weight": self.cfg["baseline"]["n_buildings_represented"] / self.n_datapoints,
             }
         )
+        # The residential_stratified sampler has no n_buildings_represented (validation rejects it): its
+        # weights are allocated from the ACS housing unit catalogue in postprocessing, not set here.
+        n_bldgs_represented = self.cfg.get("baseline", {}).get("n_buildings_represented")
+        if n_bldgs_represented is not None:
+            measure_args["BuildExistingModel"]["sample_weight"] = n_bldgs_represented / self.n_datapoints
 
         osw = {
             "id": sim_id,

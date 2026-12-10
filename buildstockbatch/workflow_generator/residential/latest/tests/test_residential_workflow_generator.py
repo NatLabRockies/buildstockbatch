@@ -200,6 +200,21 @@ def test_emissions_electricity_values(upgrade, emissions, expected_folders, expe
 
 
 @pytest.mark.parametrize(
+    "baseline, expected_sample_weight",
+    [
+        ({"n_buildings_represented": 100}, 10.0),
+        ({}, None),  # residential_stratified: weights come from the catalogue allocation
+    ],
+)
+def test_sample_weight_from_n_buildings_represented(baseline, expected_sample_weight):
+    cfg = copy.deepcopy(test_cfg)
+    cfg["baseline"] = baseline
+    osw = ResidentialHpxmlWorkflowGenerator(cfg, 10).create_osw("bldg1", 1, None)
+    arguments = osw["steps"][0]["arguments"]
+    assert arguments.get("sample_weight") == expected_sample_weight
+
+
+@pytest.mark.parametrize(
     "electricity_factor",
     [
         {},
@@ -215,6 +230,18 @@ def test_emissions_requires_electricity_factor(electricity_factor):
     }
     generator = ResidentialHpxmlWorkflowGenerator(cfg, 10)
     with pytest.raises(ValidationError, match="must specify exactly one of elec_folder or elec_value"):
+        generator.validate()
+
+
+@pytest.mark.parametrize("scenario_name", ["LRMER:MidCase_15", "LRMER_MidCase_15: Sampling Region"])
+def test_emissions_scenario_name_may_not_contain_a_colon(scenario_name):
+    """The name becomes one level of a timeseries column name, whose levels are separated by ": "."""
+    cfg = copy.deepcopy(test_cfg)
+    cfg["workflow_generator"]["args"] = {
+        "emissions": [{"scenario_name": scenario_name, "type": "CO2e", "elec_value": 392.6}]
+    }
+    generator = ResidentialHpxmlWorkflowGenerator(cfg, 10)
+    with pytest.raises(ValidationError, match="must not contain a colon"):
         generator.validate()
 
 

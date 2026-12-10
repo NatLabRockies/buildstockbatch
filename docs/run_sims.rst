@@ -35,6 +35,30 @@ you can submit a project file to be simulated by passing it to the ``buildstock_
     Running the simulation with ``postprocessonly`` when there is already postprocessed results from previous run will
     overwrite those results.
 
+.. _publish-annual-only:
+
+Publishing the annual results on their own
+..........................................
+
+When ``postprocessing: publish_annual_results`` is set, publishing happens at the end of
+postprocessing. It can also be run on its own afterwards, against the annual parquet an
+earlier postprocessing run wrote:
+
+.. code-block:: bash
+
+    buildstock_kestrel --publishannualonly your_project_file.yml
+
+This publishes whether or not ``publish_annual_results`` is set in the project file, so a run
+that wants the two kept apart can leave that option ``false`` and publish when it is ready. It
+does nothing else: no simulations, no combine, no S3 upload, no cleanup.
+
+On Kestrel this submits a single-node job rather than the multi-node postprocessing job,
+because the publication pipeline does not use dask. Size it with ``kestrel: publication:
+time`` and ``kestrel: publication: node_memory_mb``; the throughput knob is
+``postprocessing: publication: write_workers``.
+
+The same flag works for ``buildstock_local``.
+
 
 Project configuration
 .....................

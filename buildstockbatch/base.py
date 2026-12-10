@@ -13,6 +13,7 @@ This is the base class mixed into the deployment specific classes (i.e. kestrel,
 from dask.distributed import Client
 import difflib
 from fsspec.implementations.local import LocalFileSystem
+import importlib.util
 import logging
 from lxml import objectify
 import os
@@ -26,6 +27,7 @@ import shutil
 import subprocess
 import tempfile
 import yamale
+import yaml
 import zipfile
 import csv
 from collections import defaultdict, Counter
@@ -38,6 +40,87 @@ from buildstockbatch.utils import path_rel_to_file, get_project_configuration, r
 from buildstockbatch.__version__ import __version__ as bsb_version
 
 logger = logging.getLogger(__name__)
+
+# Zone-condition families, as OpenStudio names them: "<family>: <zone>".
+ZONE_FAMILIES = frozenset(
+    {
+        "Temperature",
+        "Dewpoint Temperature",
+        "Operative Temperature",
+        "Radiant Temperature",
+        "Humidity Ratio",
+        "Relative Humidity",
+    }
+)
+# Only the conditioned space is published. The two setpoints share the "Temperature: " prefix but
+# are not zones -- dropping them as if they were loses the published setpoint series.
+KEEP_ZONES = frozenset({"Conditioned Space", "Heating Setpoint", "Cooling Setpoint"})
+
+
+def keep_timeseries_column(col: str) -> bool:
+    """Should this raw OpenStudio timeseries column be written out?
+
+    Drops two families of column that are generated but never published:
+
+    * Zone conditions for anything but the conditioned space. Six columns per extra zone,
+      1.29 MB of a 28.68 MB building-year, and the consumer keeps only the conditioned space.
+    * The redundant emissions variants. Every Cambium scenario emits Net, Total,
+      Electricity: Net and Electricity: Total, and all four are the identical series: the
+      Cambium scenarios carry no combustion-fuel emissions (those live in the separate Fuel
+      scenario), and Net differs from Total only with PV export. Verified on 210 files across
+      all 35 upgrades -- 3,660 of 3,690 scenario-instances identical, the 30 exceptions being
+      exactly the 2 files with PV. Keeping scenario-level Net only takes 60 columns to 15.
+      Non-electric fuel totals are kept: they are the only source of the published
+      out.emissions.<fuel>.total column.
+
+    Dropping is by name and unconditional. Dropping "columns that happen to be equal" would make
+    the schema depend on whether a building has PV.
+    """
+    family, sep, rest = col.partition(": ")
+    if sep and family in ZONE_FAMILIES:
+        return rest in KEEP_ZONES
+
+    if col.startswith("Emissions: "):
+        parts = col.split(": ")
+        # Emissions: CO2e: <scenario>: <Net|Total>
+        if len(parts) == 4:
+            return parts[3] == "Net"
+        # Emissions: CO2e: <scenario>: <Fuel>: <Net|Total>
+        if len(parts) == 5:
+            return parts[3] != "Electricity" and parts[4] == "Total"
+
+    return True
+
+
+# Key under which run_building() hands a simulation's timeseries column names back to
+# run_job_batch(), which folds them and removes the key before the dpouts are written out.
+TIMESERIES_COLUMNS_KEY = "__timeseries_columns__"
+
+_timeseries_dest_cache: dict = {}
+
+
+def timeseries_destination(cfg, output_dir):
+    """Where a simulation's timeseries parquet goes: (filesystem, directory, key_buckets).
+
+    With ``postprocessing.raw_timeseries_s3`` the parquet goes straight to S3 and nothing lands
+    on the cluster filesystem. The filesystem object is cached per worker process: building one
+    is cheap but not free, and this is called once per simulation.
+    """
+    pp = cfg.get("postprocessing") or {}
+    if not pp.get("raw_timeseries_s3"):
+        return LocalFileSystem(), f"{output_dir}/results/simulation_output/timeseries", 0
+
+    s3_cfg = (pp.get("aws") or {}).get("s3")
+    if not s3_cfg:
+        raise ValidationError("postprocessing.raw_timeseries_s3 requires postprocessing.aws.s3 to say where to write.")
+    run_name = os.path.basename(str(output_dir).rstrip("/\\"))
+    ts_dir = f"{s3_cfg['bucket']}/{s3_cfg['prefix'].strip('/')}/{run_name}/{postprocessing.RAW_TIMESERIES_SUBDIR}"
+    if ts_dir not in _timeseries_dest_cache:
+        import s3fs  # noqa: PLC0415  -- imported lazily; it is slow and only needed for this path
+
+        _timeseries_dest_cache[ts_dir] = s3fs.S3FileSystem()
+    # 256 prefixes per upgrade, from the first PUT rather than after S3 repartitions a hot one
+    return _timeseries_dest_cache[ts_dir], ts_dir, 256
 
 
 class BuildStockBatchBase(object):
@@ -188,7 +271,16 @@ class BuildStockBatchBase(object):
         return sim_id, sim_dir
 
     @staticmethod
-    def cleanup_sim_dir(sim_dir, dest_fs, simout_ts_dir, upgrade_id, building_id, low_disk=False):
+    def cleanup_sim_dir(
+        sim_dir,
+        dest_fs,
+        simout_ts_dir,
+        upgrade_id,
+        building_id,
+        low_disk=False,
+        key_buckets=0,
+        keep_timeseries_csv=False,
+    ):
         """Clean up the output directory for a single simulation.
 
         :param sim_dir: simulation directory
@@ -203,10 +295,28 @@ class BuildStockBatchBase(object):
         :type building_id: int
         :param low_disk: If true, remove the simulation directory entirely to save disk space
         :type low_disk: bool
+        :param key_buckets: If non-zero, insert a hash bucket directory between the upgrade and
+            the file, spreading the keys over this many prefixes. S3 scales request rate per
+            prefix and takes 30-60 minutes to repartition a hot one, so a run that opens with
+            tens of thousands of concurrent PUTs into ``up00/`` can be throttled before S3
+            reacts. Zero keeps the flat layout, which is what a POSIX destination wants.
+        :type key_buckets: int
+        :param keep_timeseries_csv: If true, leave run/results_timeseries.csv in place after
+            writing its parquet. The local runner sets it: its runs are small, and ResStock's CI
+            reads the raw CSV, which carries columns the parquet drops (see
+            ``keep_timeseries_column``) under their unsuffixed OpenStudio names.
+        :type keep_timeseries_csv: bool
+        :return: the column names written to the timeseries parquet, or None if there was no
+            timeseries to write. The raw schema is ragged across buildings -- a home with no
+            garage, no PV and no heat pump has far fewer columns than one with all three -- and
+            nothing reads every file to find the superset, so each simulation reports its own
+            and the job folds them together (see ``write_timeseries_columns``).
+        :rtype: list[str] | None
         """
 
         # Convert the timeseries data to parquet
         # and copy it to the results directory
+        timeseries_columns = None
         output_dir = os.path.join(sim_dir, "run")
         timeseries_filepath = os.path.join(output_dir, "results_timeseries.csv")
         # FIXME: Allowing both names here for compatibility. Should consolidate on one timeseries filename.
@@ -237,33 +347,86 @@ class BuildStockBatchBase(object):
                 tsdf[col] = tsdf[col].astype(pd.ArrowDtype(pa.timestamp("s")))
             for schedules_filepath in schedules_filepaths:
                 schedules = read_csv(schedules_filepath, dtype=np.float64)
-                schedules.rename(columns=lambda x: f"schedules_{x}", inplace=True)
+                # "Schedules: ceiling_fan", to match the OpenStudio naming of every other column.
+                # The merge key is assigned after the rename on purpose: renaming it too would
+                # make it "Schedules: TimeDST" and the merge would fail.
+                schedules.rename(columns=lambda x: f"Schedules: {x}", inplace=True)
                 schedules["TimeDST"] = tsdf["Time"]
                 tsdf = tsdf.merge(schedules, how="left", on="TimeDST")
 
-            def get_clean_column_name(x):
-                """ "
-                Will rename column names like End Use: Natural Gas: Range/Oven to
-                end_use__natural_gas__range_oven__kbtu to play nice with Athena
+            # Build the published timestamp here rather than downstream, where it cost a per-row
+            # Python call (293 ms/building). ResStock timestamps are end-of-interval, so step
+            # back one interval before forcing the year and step forward again.
+            #
+            # Converting to EST pushes some intervals out of the simulation year, and forcing the
+            # year wraps them round to the other end -- that rotation is the published
+            # convention. Which end depends on the building's own timezone: east of EST the
+            # series shifts back and the leading intervals wrap to December, west of it the
+            # series shifts forward and the trailing intervals wrap to January. Both directions
+            # happen in one run, so both are handled.
+            if "TimeUTC" in actual_time_cols:
+                local_time = tsdf["Time"].astype("datetime64[s]")
+                timestep = local_time.diff().iloc[1]
+                sim_year = local_time.iloc[0].year
+                start = tsdf["TimeUTC"].astype("datetime64[s]") - pd.Timedelta(hours=5) - timestep
+                behind = start.dt.year < sim_year
+                if behind.any():
+                    start = start.mask(behind, start + pd.DateOffset(years=1))
+                ahead = start.dt.year > sim_year
+                if ahead.any():
+                    start = start.mask(ahead, start - pd.DateOffset(years=1))
+                # Concatenate rather than insert: pandas 3 read_csv leaves one block per column, and
+                # inserting into a frame with more than 100 blocks raises a PerformanceWarning.
+                timestamp = (start + timestep).astype("datetime64[s]").rename("timestamp")
+                tsdf = pd.concat([tsdf.drop(columns=actual_time_cols), timestamp], axis=1)
+            else:
+                # Legacy enduse_timeseries.csv has no TimeUTC to shift from; leave its time
+                # columns alone rather than inventing a timestamp with different semantics.
+                logger.warning(f"No TimeUTC column in {timeseries_filepath}; not building a timestamp column.")
+
+            tsdf = tsdf[[col for col in tsdf.columns if keep_timeseries_column(col)]]
+
+            def with_units(x):
+                """End Use: Natural Gas: Range/Oven -> End Use: Natural Gas: Range/Oven: kBtu
+
+                The raw OpenStudio name with the unit appended after ": ". A colon rather than
+                HPXML's own "(MBtu)" convention because timeseries units contain parentheses and
+                slashes -- Btu/(hr*ft^2), kgWater/kgDryAir -- so a parenthesised suffix cannot be
+                parsed back out. With a colon the unit is always the last split(": ") element.
                 """
                 unit = units_dict.get(x)  # missing units (e.g. for time) gets nan
                 unit = unit if isinstance(unit, str) else ""
-                sepecial_characters = [":", " ", "/"]
-                for char in sepecial_characters:
-                    x = x.replace(char, "_")
-                x = x + "__" + unit if unit else x
-                return x.lower()
+                return f"{x}: {unit}" if unit else x
 
-            tsdf.rename(columns=get_clean_column_name, inplace=True)
+            tsdf.rename(columns=with_units, inplace=True)
+
+            # float32 holds ~7 significant digits, which is more than the simulation resolves.
+            # The timestamp column is datetime64 and so is not selected.
+            float64_cols = tsdf.select_dtypes(include=["float64"]).columns
+            tsdf[float64_cols] = tsdf[float64_cols].astype("float32")
+
+            bucket = f"{building_id % key_buckets:02x}/" if key_buckets else ""
             postprocessing.write_dataframe_as_parquet(
                 tsdf,
                 dest_fs,
-                f"{simout_ts_dir}/up{upgrade_id:02d}/bldg{building_id:07d}.parquet",
+                f"{simout_ts_dir}/up{upgrade_id:02d}/{bucket}bldg{building_id:07d}.parquet",
             )
+            timeseries_columns = list(tsdf.columns)
+            del tsdf
+
+            # The parquet now holds everything the published results need, so drop the CSV unless
+            # asked to keep it: otherwise it is tarred into simulations_job*.tar.gz and kept for the
+            # life of the run. It is by far the largest thing a simulation leaves behind -- 42 MB of text
+            # against a 7.6 MB parquet, 86% of one job's tarball in the raw_ts_test_1k run -- so
+            # at a million datapoints over 35 upgrades keeping it costs a few hundred TB that the
+            # cluster filesystem does not have. Only the file just converted is removed; a run
+            # whose timeseries could not be written keeps its CSV to be diagnosed from.
+            if not keep_timeseries_csv:
+                os.remove(timeseries_filepath)
 
         if low_disk:
             shutil.rmtree(sim_dir, ignore_errors=True)
-            return
+            return timeseries_columns
 
         # Remove files already in data_point.zip
         zipfilename = os.path.join(sim_dir, "run", "data_point.zip")
@@ -282,18 +445,23 @@ class BuildStockBatchBase(object):
         if os.path.isdir(reports_dir):
             shutil.rmtree(reports_dir, ignore_errors=True)
 
+        return timeseries_columns
+
     @classmethod
     def validate_project(cls, project_file):
+        assert cls.validate_stratified_schema_version(project_file)
         assert cls.validate_project_schema(project_file)
         assert cls.validate_sampler(project_file)
         assert cls.validate_workflow_generator(project_file)
         assert cls.validate_misc_constraints(project_file)
+        assert cls.validate_n_buildings_represented(project_file)
         assert cls.validate_xor_nor_schema_keys(project_file)
         assert cls.validate_reference_scenario(project_file)
         assert cls.validate_options_lookup(project_file)
         assert cls.validate_logic(project_file)
         assert cls.validate_measure_references(project_file)
         assert cls.validate_postprocessing_spec(project_file)
+        assert cls.validate_publish_annual_results(project_file)
         assert cls.validate_resstock_or_comstock_version(project_file)
         assert cls.validate_openstudio_version(project_file)
         assert cls.validate_number_of_options(project_file)
@@ -404,6 +572,58 @@ class BuildStockBatchBase(object):
         return True
 
     @staticmethod
+    def validate_stratified_schema_version(project_file):
+        """Require schema_version 0.7 or later with the residential_stratified sampler.
+
+        Schemas before 0.7 require baseline:n_buildings_represented, which the stratified sampler rejects (see
+        validate_n_buildings_represented). Runs before the schema check, so that a stratified project on an
+        older schema gets this message rather than the schema's "n_buildings_represented: Required field missing".
+        """
+        with open(project_file) as f:
+            cfg = yaml.safe_load(f)
+        if (cfg.get("sampler") or {}).get("type") != "residential_stratified":
+            return True
+        schema_version = str(cfg.get("schema_version", ""))
+        try:
+            schema_major_minor = tuple(int(x) for x in schema_version.split("."))
+        except ValueError:
+            return True  # Not a version number; the schema check reports it
+        if schema_major_minor < (0, 7):
+            raise ValidationError(
+                f"The residential_stratified sampler requires schema_version 0.7 or later (got {schema_version}). "
+                "Set schema_version: '0.7' and remove baseline:n_buildings_represented: building weights come "
+                "from allocating the ACS housing unit catalogue to the sample, not from that key."
+            )
+        return True
+
+    @staticmethod
+    def validate_n_buildings_represented(project_file):
+        """Require baseline:n_buildings_represented, except with the stratified sampler, which rejects it.
+
+        The residential_stratified sampler's buildings are weighted by allocating the ACS housing unit
+        catalogue to them in the publication pipeline, so the size of the published stock is set by the
+        catalogue. A uniform n_buildings_represented / n_datapoints weight would be wrong for a stratified
+        sample, so rather than silently ignore the key, refuse it.
+        """
+        cfg = get_project_configuration(project_file)
+        sampler_name = cfg.get("sampler", {}).get("type")
+        has_n_bldgs = "n_buildings_represented" in cfg["baseline"]
+        if sampler_name == "residential_stratified":
+            if has_n_bldgs:
+                raise ValidationError(
+                    "baseline:n_buildings_represented is not used with the residential_stratified sampler. "
+                    "Building weights come from allocating the ACS housing unit catalogue to the sample "
+                    "(postprocessing:publish_annual_results), so the catalogue sets the size of the stock. "
+                    "Remove baseline:n_buildings_represented from the project file."
+                )
+        elif not has_n_bldgs:
+            raise ValidationError(
+                f"baseline:n_buildings_represented is required with the {sampler_name} sampler. "
+                "It sets the weight of each simulated building (n_buildings_represented / n_datapoints)."
+            )
+        return True
+
+    @staticmethod
     def validate_postprocessing_spec(project_file):
         cfg = get_project_configuration(project_file)  # noqa F841
         param_option_dict, _ = BuildStockBatchBase.get_param_option_dict(project_file)
@@ -411,6 +631,42 @@ class BuildStockBatchBase(object):
         invalid_cols = [c for c in partition_cols if c not in param_option_dict.keys()]
         if invalid_cols:
             raise ValidationError(f"The following partition columns are not valid: {invalid_cols}")
+        return True
+
+    @staticmethod
+    def validate_publish_annual_results(project_file, force=False):
+        """Validate requirements of the annual-results publication pipeline before a run starts.
+
+        :param force: check even when postprocessing:publish_annual_results is not set. The
+            --publishannualonly CLI flag publishes regardless of that config value, so the
+            checks below have to run for it too; otherwise an unsupported sampler or a missing
+            resstockpostproc is only discovered after the job has queued and started.
+        """
+        cfg = get_project_configuration(project_file)
+        if not (force or cfg.get("postprocessing", {}).get("publish_annual_results", False)):
+            return True
+        errors = []
+        if cfg.get("baseline", {}).get("skip_sims", False):
+            errors.append(
+                "postprocessing:publish_annual_results requires baseline simulations, but "
+                "baseline:skip_sims is set. The publication pipeline allocates weights from "
+                "baseline characteristics."
+            )
+        sampler_name = cfg.get("sampler", {}).get("type")
+        if sampler_name not in postprocessing.SAMPLER_TO_PUBLICATION_TYPE:
+            errors.append(
+                f"Sampler type '{sampler_name}' is not supported by publish_annual_results. "
+                f"Supported samplers: {sorted(postprocessing.SAMPLER_TO_PUBLICATION_TYPE)}"
+            )
+        if importlib.util.find_spec("resstockpostproc") is None:
+            errors.append(
+                "publish_annual_results requires the resstockpostproc package, which is not "
+                "installed. Install it with `pip install <path-to-resstock>/postprocessing` "
+                "(install.sh and create_kestrel_env.sh install it automatically when a resstock "
+                "checkout with a postprocessing folder is found)."
+            )
+        if errors:
+            raise ValidationError("\n".join(errors))
         return True
 
     @staticmethod
@@ -942,7 +1198,20 @@ class BuildStockBatchBase(object):
     def upload_results(self, *args, **kwargs):
         return postprocessing.upload_results(*args, **kwargs)
 
-    def process_results(self, skip_combine=False, use_dask_cluster=True, continue_upload=False, replace_existing=False):
+    def process_results(
+        self,
+        skip_combine=False,
+        use_dask_cluster=True,
+        continue_upload=False,
+        replace_existing=False,
+        publish_only=False,
+    ):
+        """Run the postprocessing steps that follow the simulations.
+
+        :param publish_only: run only publish_annual_results, against the parquet an earlier
+            postprocessing run already wrote. Nothing is combined, uploaded or removed. The
+            publication pipeline is polars, not dask, so this path wants no dask cluster.
+        """
         if use_dask_cluster:
             self.get_dask_client()  # noqa F841
 
@@ -956,12 +1225,25 @@ class BuildStockBatchBase(object):
             else:
                 do_timeseries = "timeseries_csv_export" in wfg_args.keys()
 
+            pp_cfg = self.cfg.get("postprocessing") or {}
+            # The consumer may read the raw per-building files instead of the combined ones.
+            do_combine = pp_cfg.get("combine_timeseries", True)
+
             fs = self.get_fs()
-            if not skip_combine:
-                postprocessing.combine_results(fs, self.results_dir, self.cfg, do_timeseries=do_timeseries)
+            if not (skip_combine or publish_only):
+                postprocessing.combine_results(
+                    fs, self.results_dir, self.cfg, do_timeseries=do_timeseries and do_combine
+                )
+
+            # Publish the superset of the raw files' ragged columns, which the combine would
+            # otherwise have been the only thing to work out. Done whether or not the combine
+            # ran, because the consumer of the raw files needs it either way.
+            if do_timeseries and pp_cfg.get("raw_timeseries_s3") and not publish_only:
+                ts_fs, ts_dir, _ = timeseries_destination(self.cfg, self.output_dir)
+                postprocessing.combine_timeseries_columns(ts_fs, ts_dir)
 
             aws_conf = self.cfg.get("postprocessing", {}).get("aws", {})
-            if "s3" in aws_conf or "aws" in self.cfg:
+            if ("s3" in aws_conf or "aws" in self.cfg) and not publish_only:
                 s3_bucket, s3_prefix = self.upload_results(
                     aws_conf,
                     self.output_dir,
@@ -977,6 +1259,25 @@ class BuildStockBatchBase(object):
                         s3_bucket,
                         s3_prefix,
                     )
+
+            # keep_individual_timeseries named a cleanup that nothing ever called, so runs that
+            # asked for the per-simulation files to be removed kept them anyway. Under
+            # raw_timeseries_s3 there is nothing here to remove: the files went straight to S3.
+            if not pp_cfg.get("raw_timeseries_s3") and not publish_only:
+                postprocessing.remove_intermediate_files(
+                    fs,
+                    self.results_dir,
+                    keep_individual_timeseries=pp_cfg.get("keep_individual_timeseries", False),
+                )
+
+            # Publishing reads only the annual parquet the combine wrote and writes outside the
+            # tree upload_results sweeps, so it depends on nothing above and nothing above
+            # depends on it. It goes last so that a failure in this step -- the optional one,
+            # and the one with no measured runtime at production scale -- leaves the uploaded
+            # results and the Athena tables intact, and is cheap to retry on its own with
+            # --publishannualonly.
+            if publish_only or pp_cfg.get("publish_annual_results", False):
+                postprocessing.publish_annual_results(fs, self.results_dir, self.cfg)
         finally:
             if use_dask_cluster:
                 self.cleanup_dask()
