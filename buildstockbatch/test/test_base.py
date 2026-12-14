@@ -133,7 +133,12 @@ def test_upload_files(mocker, basic_residential_project_file):
         return_value={"Crawler": {"State": "READY", "LastCrawl": {"Status": "SUCCEEDED"}}}
     )
     mocked_boto3.client = MagicMock(return_value=mocked_glueclient)
-    mocked_boto3.resource().Bucket().objects.filter.side_effect = [[], ["a", "b", "c"]]
+    # Nothing is under the run prefix yet when upload_results lists it, so it lists no
+    # subdirectory; the crawler's check then finds the uploaded files.
+    # Set up through return_value so these lines record no calls on mocked_boto3.
+    mocked_bucket = mocked_boto3.resource.return_value.Bucket.return_value
+    mocked_bucket.meta.client.get_paginator.return_value.paginate.return_value = []
+    mocked_bucket.objects.filter.return_value.limit.return_value = ["a"]
     project_filename, results_dir = basic_residential_project_file(upload_config)
     buildstock_csv_path = (
         Path(results_dir).parent

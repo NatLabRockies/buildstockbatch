@@ -1012,6 +1012,32 @@ def remove_intermediate_files(fs, results_dir, keep_individual_timeseries=False)
         fs.rm(ts_in_dir, recursive=True)
 
 
+def list_previous_upload_keys(bucket, s3_prefix_output):
+    """The keys under the run's S3 prefix that a previous upload_results could have written.
+
+    Under raw_timeseries_s3 the simulations have already written their parquet files to
+    <s3_prefix_output>timeseries_raw/. They are this run's own output, not a previous upload, and
+    nothing here ever writes into that subdirectory, so they must not count as existing files:
+    otherwise every such run stops here, and --replace_existing would delete the timeseries.
+
+    They must not be listed either. A production run puts tens of millions of objects there, and
+    listing them to throw them away takes S3 hours (about 1,500 keys a second, so ~6 h for 32M),
+    which is longer than the postprocessing job has left. So list the run prefix one level deep
+    first, then list in full only the subdirectories other than timeseries_raw/.
+    """
+    raw_ts_prefix = s3_prefix_output + RAW_TIMESERIES_SUBDIR + "/"
+    keys = []
+    subprefixes = []
+    paginator = bucket.meta.client.get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=bucket.name, Prefix=s3_prefix_output, Delimiter="/"):
+        keys.extend(obj["Key"] for obj in page.get("Contents", []))
+        subprefixes.extend(p["Prefix"] for p in page.get("CommonPrefixes", []))
+    for subprefix in subprefixes:
+        if subprefix != raw_ts_prefix:
+            keys.extend(obj.key for obj in bucket.objects.filter(Prefix=subprefix))
+    return keys
+
+
 def upload_results(
     aws_conf, output_dir, results_dir, buildstock_csv_filename, continue_upload=False, replace_existing=False
 ):
@@ -1040,16 +1066,7 @@ def upload_results(
     region_name = aws_conf.get("region_name", "us-west-2")
     s3 = boto3.resource("s3", region_name=region_name, config=S3_TRANSFER_CONFIG)
     bucket = s3.Bucket(s3_bucket)
-    # Under raw_timeseries_s3 the simulations have already written millions of parquet files to
-    # <s3_prefix_output>timeseries_raw/. They are this run's own output, not a previous upload, and
-    # nothing here ever writes into that subdirectory, so they must not count as existing files:
-    # otherwise every such run stops here, and --replace_existing would delete the timeseries.
-    raw_ts_subdir = RAW_TIMESERIES_SUBDIR + "/"
-    existing_keys = [
-        f.key
-        for f in bucket.objects.filter(Prefix=s3_prefix_output)
-        if not f.key.removeprefix(s3_prefix_output).startswith(raw_ts_subdir)
-    ]
+    existing_keys = list_previous_upload_keys(bucket, s3_prefix_output)
     existing_files = {key.removeprefix(s3_prefix_output) for key in existing_keys}
 
     if len(existing_files) > 0:

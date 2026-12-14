@@ -446,6 +446,10 @@ def test_replace_existing(basic_residential_project_file, mocker, scenario):
     # Mock the S3 filesystem and existing files
     mock_s3_resource = mocker.patch("boto3.resource").return_value
     mock_bucket = mock_s3_resource.Bucket.return_value
+    run_prefix = f"dummy/{results_path.name}/"
+    mock_bucket.meta.client.get_paginator.return_value.paginate.return_value = [
+        {"CommonPrefixes": [{"Prefix": f"{run_prefix}baseline/"}]}
+    ]
     mock_objects_filter_return_value = mocker.MagicMock()
     mock_objects_filter_return_value.delete.return_value = None
     mock_bucket.objects.filter.return_value = mock_objects_filter_return_value
@@ -502,12 +506,9 @@ def test_upload_does_not_see_the_raw_timeseries_as_a_previous_upload(basic_resid
     (results_path / "parquet").mkdir(parents=True, exist_ok=True)
 
     mock_bucket = mocker.patch("boto3.resource").return_value.Bucket.return_value
-    objects_filter = mocker.MagicMock()
-    mock_bucket.objects.filter.return_value = objects_filter
     run_prefix = f"dummy/{results_path.name}/"
-    objects_filter.__iter__.return_value = [
-        mocker.MagicMock(key=f"{run_prefix}{postprocessing.RAW_TIMESERIES_SUBDIR}/up00/a7/bldg0000001.parquet"),
-        mocker.MagicMock(key=f"{run_prefix}{postprocessing.RAW_TIMESERIES_SUBDIR}/up01/3f/bldg0000002.parquet"),
+    mock_bucket.meta.client.get_paginator.return_value.paginate.return_value = [
+        {"CommonPrefixes": [{"Prefix": f"{run_prefix}{postprocessing.RAW_TIMESERIES_SUBDIR}/"}]}
     ]
 
     # Nothing but raw timeseries is there, so this is a first upload: no flag needed, no error.
@@ -518,7 +519,45 @@ def test_upload_does_not_see_the_raw_timeseries_as_a_previous_upload(basic_resid
         buildstock_csv_filename=None,
     )
     mock_bucket.delete_objects.assert_not_called()
-    objects_filter.delete.assert_not_called()
+    # ... and the raw timeseries are never listed: there are tens of millions of them.
+    mock_bucket.objects.filter.assert_not_called()
+
+
+def test_previous_upload_keys_skip_the_raw_timeseries(mocker):
+    """Only the run's own upload subdirectories are listed in full, never timeseries_raw/."""
+    run_prefix = "prefix/run/"
+    bucket = mocker.MagicMock()
+    bucket.name = "bucket"
+    bucket.meta.client.get_paginator.return_value.paginate.return_value = [
+        {
+            "Contents": [{"Key": f"{run_prefix}stray.txt"}],
+            "CommonPrefixes": [
+                {"Prefix": f"{run_prefix}baseline/"},
+                {"Prefix": f"{run_prefix}{postprocessing.RAW_TIMESERIES_SUBDIR}/"},
+            ],
+        },
+        {"CommonPrefixes": [{"Prefix": f"{run_prefix}upgrades/"}]},
+    ]
+    listed = {
+        f"{run_prefix}baseline/": [mocker.MagicMock(key=f"{run_prefix}baseline/results_up00.parquet")],
+        f"{run_prefix}upgrades/": [mocker.MagicMock(key=f"{run_prefix}upgrades/upgrade=1/results_up01.parquet")],
+    }
+    bucket.objects.filter.side_effect = lambda Prefix: listed[Prefix]
+
+    keys = postprocessing.list_previous_upload_keys(bucket, run_prefix)
+
+    assert keys == [
+        f"{run_prefix}stray.txt",
+        f"{run_prefix}baseline/results_up00.parquet",
+        f"{run_prefix}upgrades/upgrade=1/results_up01.parquet",
+    ]
+    bucket.meta.client.get_paginator.return_value.paginate.assert_called_once_with(
+        Bucket="bucket", Prefix=run_prefix, Delimiter="/"
+    )
+    assert [c.kwargs["Prefix"] for c in bucket.objects.filter.call_args_list] == [
+        f"{run_prefix}baseline/",
+        f"{run_prefix}upgrades/",
+    ]
 
 
 def _dpouts_from_raw_simulations(fs, sim_out_dir, reporting_measures=()):
