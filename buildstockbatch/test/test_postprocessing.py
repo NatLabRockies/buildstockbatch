@@ -644,3 +644,44 @@ def test_annual_results_are_parquet_only(basic_residential_project_file, mocker)
     assert list(results_path.rglob("results_up*.csv.gz")) == []
     # annual_staging is scratch space for splitting the results by upgrade, not an output
     assert not (results_path / "annual_staging").exists()
+
+
+def test_read_staged_upgrade_matches_dask_read(tmp_path):
+    """The per-upgrade read gives the same dataframe dd.read_parquet(...).compute() did.
+
+    It exists so that no one task has to hold, and send to the client, a whole upgrade at once.
+    """
+    import dask.dataframe as dd
+
+    n = 40
+    df = pd.DataFrame(
+        {
+            "building_id": range(n),
+            "upgrade": [0, 1] * (n // 2),
+            "build_existing_model.state": ["CO", "TX", None, "WA"] * (n // 4),
+            "report_simulation_output.energy_use_total_m_btu": [float(i) for i in range(n)],
+            "apply_upgrade.applicable": [True, False, None, True] * (n // 4),
+        }
+    )
+    staging_dir = tmp_path / "annual_staging"
+    dd.from_pandas(df, npartitions=7).to_parquet(
+        str(staging_dir), engine="pyarrow", partition_on=["upgrade"], write_index=False, write_metadata_file=False
+    )
+    fs = LocalFileSystem()
+    for upgrade_id in (0, 1):
+        upgrade_dir = str(staging_dir / f"upgrade={upgrade_id}")
+        expected = dd.read_parquet(upgrade_dir, filesystem=fs, dtype_backend="pyarrow").compute()
+        # dask reads "upgrade" back out of the directory name; combine_results sets it itself.
+        expected = expected.drop(columns="upgrade")
+        got = postprocessing.read_staged_upgrade(fs, upgrade_dir)
+        assert len(fs.glob(f"{upgrade_dir}/*.parquet")) > 1
+        pd.testing.assert_frame_equal(
+            got.sort_values("building_id").reset_index(drop=True),
+            expected.sort_values("building_id").reset_index(drop=True),
+        )
+
+
+def test_read_staged_upgrade_with_no_files(tmp_path):
+    (tmp_path / "upgrade=3").mkdir()
+    with pytest.raises(FileNotFoundError):
+        postprocessing.read_staged_upgrade(LocalFileSystem(), str(tmp_path / "upgrade=3"))

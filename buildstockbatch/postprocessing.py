@@ -270,6 +270,42 @@ def get_parquet_schema(fs, filename):
         return parquet.read_schema(f)
 
 
+def read_parquet_table(fs, filename):
+    with fs.open(filename, "rb") as f:
+        return parquet.read_table(f)
+
+
+def read_staged_upgrade(fs, upgrade_dir):
+    """Read one upgrade's staged annual results into a single dataframe on the client.
+
+    Each file is read by its own task and comes back to the client on its own; the client joins
+    the pieces. This replaces dd.read_parquet(upgrade_dir).compute(), whose compute() first
+    concatenates every partition into one on a single worker and then sends that to the client
+    as one object. At a million buildings that object is about 40 GB, and the worker holding it
+    ran out of memory or stopped answering heartbeats while sending it, was restarted, and
+    redid the concatenation -- for hours, without finishing one upgrade.
+
+    The pieces are pyarrow tables, so joining them is concat_tables, which copies nothing. The
+    dtypes are the ones dd.read_parquet(dtype_backend="pyarrow") gave, strings included, so the
+    code after the read sees the same dataframe it always has.
+    """
+    filenames = sorted(fs.glob(f"{upgrade_dir}/*.parquet"))
+    if not filenames:
+        raise FileNotFoundError(f"No staged annual results files in {upgrade_dir}")
+    tables = dask.compute(*[dask.delayed(read_parquet_table)(fs, f) for f in filenames])
+    table = pa.concat_tables(tables, promote_options="permissive")
+    del tables
+    return table.to_pandas(types_mapper=_dask_read_dtype)
+
+
+def _dask_read_dtype(arrow_type):
+    # dask turns arrow strings into pandas' pyarrow-backed string dtype, and everything else into
+    # ArrowDtype.
+    if pa.types.is_string(arrow_type) or pa.types.is_large_string(arrow_type):
+        return pd.StringDtype("pyarrow")
+    return pd.ArrowDtype(arrow_type)
+
+
 def read_results_parquet(fs, filename, all_cols=None):
     """Read one job's results file, padded out to the whole run's columns.
 
@@ -668,7 +704,7 @@ def combine_results(fs, results_dir, cfg, do_timeseries=True):
         if not fs.exists(upgrade_dir):
             logger.warning(f"There are no annual results for upgrade {upgrade_id}. Skipping it.")
             continue
-        df = dd.read_parquet(upgrade_dir, filesystem=fs, dtype_backend="pyarrow").compute()
+        df = read_staged_upgrade(fs, upgrade_dir)
         # partition_on moved "upgrade" into the directory name; the code below still wants it.
         df["upgrade"] = upgrade_id
         logger.info(f"Obtained results_df for {upgrade_id} with {len(df)} datapoints. ")
