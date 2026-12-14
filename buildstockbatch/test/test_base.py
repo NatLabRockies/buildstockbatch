@@ -50,11 +50,11 @@ def test_reference_scenario(basic_residential_project_file):
         bsb.process_results()
         get_dask_client_mock.assert_called_once()
 
-    # test results.csv files
-    test_path = os.path.join(results_dir, "results_csvs")
-    test_csv = read_csv(os.path.join(test_path, "results_up01.csv.gz")).set_index("building_id").sort_index()
-    assert len(test_csv["apply_upgrade.reference_scenario"].unique()) == 1
-    assert test_csv["apply_upgrade.reference_scenario"].iloc[0] == "example_reference_scenario"
+    # test the annual results
+    test_path = os.path.join(results_dir, "parquet", "upgrades", "upgrade=1", "results_up01.parquet")
+    test_df = pd.read_parquet(test_path).set_index("building_id").sort_index()
+    assert len(test_df["apply_upgrade.reference_scenario"].unique()) == 1
+    assert test_df["apply_upgrade.reference_scenario"].iloc[0] == "example_reference_scenario"
 
 
 def test_downselect_integer_options(basic_residential_project_file, mocker):
@@ -133,7 +133,12 @@ def test_upload_files(mocker, basic_residential_project_file):
         return_value={"Crawler": {"State": "READY", "LastCrawl": {"Status": "SUCCEEDED"}}}
     )
     mocked_boto3.client = MagicMock(return_value=mocked_glueclient)
-    mocked_boto3.resource().Bucket().objects.filter.side_effect = [[], ["a", "b", "c"]]
+    # Nothing is under the run prefix yet when upload_results lists it, so it lists no
+    # subdirectory; the crawler's check then finds the uploaded files.
+    # Set up through return_value so these lines record no calls on mocked_boto3.
+    mocked_bucket = mocked_boto3.resource.return_value.Bucket.return_value
+    mocked_bucket.meta.client.get_paginator.return_value.paginate.return_value = []
+    mocked_bucket.objects.filter.return_value.limit.return_value = ["a"]
     project_filename, results_dir = basic_residential_project_file(upload_config)
     buildstock_csv_path = (
         Path(results_dir).parent
@@ -267,12 +272,6 @@ def test_skipping_baseline(basic_residential_project_file):
 
     up01_parquet = os.path.join(results_dir, "parquet", "upgrades", "upgrade=1", "results_up01.parquet")
     assert os.path.exists(up01_parquet)
-
-    up00_csv_gz = os.path.join(results_dir, "results_csvs", "results_up00.csv.gz")
-    assert not os.path.exists(up00_csv_gz)
-
-    up01_csv_gz = os.path.join(results_dir, "results_csvs", "results_up01.csv.gz")
-    assert os.path.exists(up01_csv_gz)
 
     baseline_ts = os.path.join(results_dir, "parquet", "timeseries", "upgrade=0", "group0.parquet")
     assert not os.path.exists(baseline_ts)

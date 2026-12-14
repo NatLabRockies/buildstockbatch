@@ -93,3 +93,50 @@ Development Changelog
         both scenarios that use hourly schedules and scenarios that use constant
         values. The previous
         ``2025.12.03`` generator remains available for existing projects.
+
+
+    .. change::
+        :tags: validation, feature
+
+        Adds project schema version ``0.7``, in which ``baseline`` and ``baseline: n_buildings_represented`` are
+        optional. The ``residential_stratified`` sampler requires schema version ``0.7`` or later and rejects
+        ``n_buildings_represented``: that sampler's buildings are weighted by allocating the ACS housing unit
+        catalogue to them in ``publish_annual_results``, so the catalogue, not this key, sets the size of the
+        stock, and the key was being silently ignored. ``n_buildings_represented`` is still required with every
+        other sampler, and schema versions ``0.3`` to ``0.6`` are unchanged. The latest residential workflow
+        generator omits ``sample_weight`` when the key is absent.
+
+    .. change::
+        :tags: sampler, bugfix
+
+        The ``residential_stratified`` sampler passes ``segment_family_vars`` to ResStock's sampler. Its
+        generated ``sampler_config.yaml`` replaces ResStock's, and it carried only ``segment_vars``,
+        ``segment_selection_sample_size`` and ``num_samples_per_segment``, so ResStock's guarantee that every
+        sampling region x building type x heating fuel family keeps a segment was silently off. The new
+        optional ``segment_family_vars`` argument defaults to ``Sampling Region``, ``Geometry Building Type
+        RECS`` and ``Heating Fuel`` (those that are also segment variables); an empty list turns the
+        guarantee off. ResStock branches without the guarantee ignore the key.
+
+    .. change::
+        :tags: postprocessing, feature
+
+        ``publish_annual_results`` is now a step of its own at the end of ``process_results``, rather than
+        the last two lines of ``combine_results``, and a new ``--publishannualonly`` flag on
+        ``buildstock_local`` and ``buildstock_kestrel`` runs that step alone against the annual parquet an
+        earlier postprocessing run wrote. The flag publishes whether or not
+        ``postprocessing:publish_annual_results`` is set, so a project can leave the option off and publish
+        separately. Publishing also moves after the S3 upload and the Athena tables, which it shares no files
+        with. On Kestrel the flag submits a single-node job sized by the new ``kestrel:publication:`` section,
+        rather than the heterogeneous postprocessing job: the publication pipeline is polars and never used
+        the dask scheduler or worker nodes that job allocates.
+
+    .. change::
+        :tags: postprocessing, feature
+
+        ``postprocessing:publication`` gained ``sampling_region_version`` and
+        ``null_building_threshold``, the two publication knobs that depend on the run rather than on the
+        machine. The stratified allocation matches housing unit catalogue rows to simulated buildings on
+        ``in.sampling_region_id``, so it has to read the same ``sampling_regions_<version>.json`` the sample
+        was drawn with; against any other version the two sets of region ids are disjoint, every row misses,
+        and the publication is rejected after doing the whole allocation first. ``resstockpostproc`` has a
+        default, but it follows whichever version is current rather than whichever version produced the run.

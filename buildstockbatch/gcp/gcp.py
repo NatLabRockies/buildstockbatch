@@ -196,7 +196,8 @@ class GcpBatch(DockerBatchBase):
         storage_client = storage.Client(project=self.gcp_project)
         output_dir = os.path.join(self.cfg["gcp"]["gcs"]["prefix"], "results", "simulation_output")
         bucket = storage_client.bucket(self.gcs_bucket)
-        blobs = bucket.list_blobs(prefix=os.path.join(output_dir, "results_job"))
+        # Covers both results_parquet/ and the older results_job*.json.gz
+        blobs = bucket.list_blobs(prefix=os.path.join(output_dir, "results"))
 
         try:
             blob = next(blobs)
