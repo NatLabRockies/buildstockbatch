@@ -15,7 +15,8 @@ source "$MY_PYTHON_ENV/bin/activate"
 # Setting to user-specific dir to avoid
 # issues with deleting previous buildstock run debris
 export LOCAL_SCRATCH=$TMPDIR
-source "${BUILDSTOCK_AWS_CREDENTIALS:-/kfs2/shared-projects/buildstock/aws_credentials.sh}"
+AWS_CREDENTIALS="${BUILDSTOCK_AWS_CREDENTIALS:-/kfs2/shared-projects/buildstock/aws_credentials.sh}"
+source "$AWS_CREDENTIALS"
 
 export POSTPROCESS=1
 
@@ -35,6 +36,6 @@ pdsh -w $SLURM_JOB_NODELIST_PACK_GROUP_1 "free -h"
 pdsh -w $SLURM_JOB_NODELIST_PACK_GROUP_1 "df -i; df -h"
 
 $MY_PYTHON_ENV/bin/dask scheduler --scheduler-file $SCHEDULER_FILE &> $OUT_DIR/dask_scheduler.out &
-pdsh -w $SLURM_JOB_NODELIST_PACK_GROUP_1 "source ${BUILDSTOCK_AWS_CREDENTIALS:-/kfs2/shared-projects/buildstock/aws_credentials.sh}; $MY_PYTHON_ENV/bin/dask worker --scheduler-file $SCHEDULER_FILE --local-directory $LOCAL_SCRATCH/dask --nworkers ${NPROCS} --nthreads 1 --memory-limit ${MEMORY}MB" &> $OUT_DIR/dask_workers.out &
+pdsh -w $SLURM_JOB_NODELIST_PACK_GROUP_1 "source $(printf '%q' "$AWS_CREDENTIALS"); $MY_PYTHON_ENV/bin/dask worker --scheduler-file $SCHEDULER_FILE --local-directory $LOCAL_SCRATCH/dask --nworkers ${NPROCS} --nthreads 1 --memory-limit ${MEMORY}MB" &> $OUT_DIR/dask_workers.out &
 
 time python -u -m buildstockbatch.hpc kestrel "$PROJECTFILE"

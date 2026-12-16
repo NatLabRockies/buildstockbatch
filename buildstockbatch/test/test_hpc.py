@@ -5,7 +5,9 @@ import pandas as pd
 import pathlib
 import pytest
 import shutil
+import subprocess
 import tarfile
+import time
 from unittest.mock import patch
 import gzip
 
@@ -476,7 +478,52 @@ def test_aws_credentials_path_in_queue_jobs_env_vars(monkeypatch, credentials_pa
 def test_kestrel_scripts_source_configurable_aws_credentials(script):
     text = (pathlib.Path(__file__).parent / ".." / script).read_text()
     default = "/kfs2/shared-projects/buildstock/aws_credentials.sh"
-    lines = [line for line in text.splitlines() if "aws_credentials" in line]
-    assert lines
-    for line in lines:
-        assert f"${{BUILDSTOCK_AWS_CREDENTIALS:-{default}}}" in line, line
+    assert f"${{BUILDSTOCK_AWS_CREDENTIALS:-{default}}}" in text
+    assert f"source {default}" not in text
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_postprocessing_workers_source_credentials_path_with_space(tmp_path):
+    # pdsh hands its command string to a remote shell, so the credentials path must arrive quoted.
+    bin_dir = tmp_path / "bin"
+    env_dir = tmp_path / "env"
+    (env_dir / "bin").mkdir(parents=True)
+    bin_dir.mkdir()
+    worker_out = tmp_path / "worker_key.txt"
+
+    def stub(path, body):
+        path.write_text("#!/bin/bash\n" + body + "\n")
+        path.chmod(0o755)
+
+    for name in ("module", "df", "python"):
+        stub(bin_dir / name, "exit 0")
+    # drop "-w nodes"; run the command in a fresh environment, as pdsh's remote shell does
+    stub(bin_dir / "pdsh", 'shift 2; env -i PATH=/usr/bin:/bin bash -c "$1"')
+    stub(env_dir / "bin" / "dask", f'[ "$1" = worker ] && echo "$AWS_ACCESS_KEY_ID" > "{worker_out}"; exit 0')
+    (env_dir / "bin" / "activate").write_text("")
+
+    creds_dir = tmp_path / "my project"
+    creds_dir.mkdir()
+    creds = creds_dir / "aws_credentials.sh"
+    creds.write_text("export AWS_ACCESS_KEY_ID=from-project-file\n")
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    env = {
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "MY_PYTHON_ENV": str(env_dir),
+        "BUILDSTOCK_AWS_CREDENTIALS": str(creds),
+        "OUT_DIR": str(out_dir),
+        "TMPDIR": str(tmp_path),
+        "NPROCS": "1",
+        "MEMORY": "1000",
+        "PROJECTFILE": "project.yml",
+        "SLURM_JOB_NODELIST_PACK_GROUP_1": "worker1",
+    }
+    script = pathlib.Path(__file__).parent / ".." / "kestrel_postprocessing.sh"
+    subprocess.run(["bash", str(script)], env=env, cwd=tmp_path, check=True, capture_output=True)
+    for _ in range(50):  # the worker pdsh runs in the background
+        if worker_out.exists():
+            break
+        time.sleep(0.1)
+    assert worker_out.read_text().strip() == "from-project-file"
