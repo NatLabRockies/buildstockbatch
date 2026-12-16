@@ -16,6 +16,6 @@ source "$MY_PYTHON_ENV/bin/activate"
 # Setting to user-specific dir to avoid
 # issues with deleting previous buildstock run debris
 export LOCAL_SCRATCH=$TMPDIR
-source /kfs2/shared-projects/buildstock/aws_credentials.sh
+source "${BUILDSTOCK_AWS_CREDENTIALS:-/kfs2/shared-projects/buildstock/aws_credentials.sh}"
 
 time python -u -m buildstockbatch.hpc kestrel "$PROJECTFILE"
