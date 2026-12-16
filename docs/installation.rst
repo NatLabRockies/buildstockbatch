@@ -179,6 +179,18 @@ The ``-d`` and ``-e`` flags can also be combined if desired
 
    bash create_kestrel_env.sh -d -e /projects/enduse/envs mydevenv
 
+AWS credentials for postprocessing uploads on Kestrel
+.....................................................
+
+Kestrel jobs source ``/kfs2/shared-projects/buildstock/aws_credentials.sh``
+before uploading results to S3. To use your project's own credentials, point
+``BUILDSTOCK_AWS_CREDENTIALS`` at a script that exports them before you submit:
+
+::
+
+   export BUILDSTOCK_AWS_CREDENTIALS=/projects/someproject/buildstock/aws_credentials.sh
+   buildstock_kestrel project.yml
+
 Amazon Web Services (Beta)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 

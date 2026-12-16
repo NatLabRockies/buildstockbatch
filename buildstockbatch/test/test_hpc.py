@@ -458,3 +458,25 @@ def test_rerun_failed_jobs(mocker, basic_residential_project_file):
     assert not b.rerun_failed_jobs()
     queue_jobs_mocker.assert_not_called()
     queue_post_processing_mocker.assert_not_called()
+
+
+@pytest.mark.parametrize("credentials_path", [None, "/projects/crop/buildstock/aws_credentials.sh"])
+def test_aws_credentials_path_in_queue_jobs_env_vars(monkeypatch, credentials_path):
+    # The simulation and postprocessing sbatch calls export only these variables, not the whole environment.
+    monkeypatch.setenv("VIRTUAL_ENV", "something")
+    if credentials_path is None:
+        monkeypatch.delenv("BUILDSTOCK_AWS_CREDENTIALS", raising=False)
+    else:
+        monkeypatch.setenv("BUILDSTOCK_AWS_CREDENTIALS", credentials_path)
+    env = KestrelBatch._queue_jobs_env_vars()
+    assert env.get("BUILDSTOCK_AWS_CREDENTIALS") == credentials_path
+
+
+@pytest.mark.parametrize("script", ["kestrel.sh", "kestrel_postprocessing.sh"])
+def test_kestrel_scripts_source_configurable_aws_credentials(script):
+    text = (pathlib.Path(__file__).parent / ".." / script).read_text()
+    default = "/kfs2/shared-projects/buildstock/aws_credentials.sh"
+    lines = [line for line in text.splitlines() if "aws_credentials" in line]
+    assert lines
+    for line in lines:
+        assert f"${{BUILDSTOCK_AWS_CREDENTIALS:-{default}}}" in line, line

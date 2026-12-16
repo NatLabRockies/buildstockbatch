@@ -797,6 +797,9 @@ class KestrelBatch(SlurmBatch):
     @staticmethod
     def _queue_jobs_env_vars() -> dict:
         env = {"MY_PYTHON_ENV": os.environ["VIRTUAL_ENV"]}
+        # Lets a project use its own AWS credentials script; the job scripts fall back to the shared one.
+        if "BUILDSTOCK_AWS_CREDENTIALS" in os.environ:
+            env["BUILDSTOCK_AWS_CREDENTIALS"] = os.environ["BUILDSTOCK_AWS_CREDENTIALS"]
         return env
 
 

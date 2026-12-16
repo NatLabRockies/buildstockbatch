@@ -17,6 +17,16 @@ Development Changelog
 
 
     .. change::
+        :tags: kestrel, feature
+
+        Kestrel jobs source the AWS credentials script named by the
+        ``BUILDSTOCK_AWS_CREDENTIALS`` environment variable, set before
+        running ``buildstock_kestrel``. Without it they source
+        ``/kfs2/shared-projects/buildstock/aws_credentials.sh`` as before, so
+        projects without access to that folder can upload to S3 with their own
+        credentials.
+
+    .. change::
         :tags: docker, bugfix
         :pullreq: 543
 
