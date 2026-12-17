@@ -527,3 +527,19 @@ def test_postprocessing_workers_source_credentials_path_with_space(tmp_path):
             break
         time.sleep(0.1)
     assert worker_out.read_text().strip() == "from-project-file"
+
+
+def test_create_kestrel_env_pins_supported_python():
+    # The bare default `python` module on Kestrel moved to 3.14, outside python_requires.
+    import re
+
+    root = pathlib.Path(__file__).resolve().parents[2]
+    script = (root / "create_kestrel_env.sh").read_text()
+    loads = re.findall(r"^\s*module load (python\S*)", script, re.MULTILINE)
+    assert loads, "create_kestrel_env.sh does not load a python module"
+    lo, hi = re.search(r'python_requires=">=(\d+\.\d+), <(\d+\.\d+)"', (root / "setup.py").read_text()).groups()
+    as_tuple = lambda v: tuple(int(x) for x in v.split(".")[:2])  # noqa: E731
+    for mod in loads:
+        m = re.fullmatch(r"python/(\d+\.\d+)(\.\d+)?", mod)
+        assert m, f"{mod} does not pin a python version"
+        assert as_tuple(lo) <= as_tuple(m.group(1)) < as_tuple(hi), f"{mod} is outside python_requires"
