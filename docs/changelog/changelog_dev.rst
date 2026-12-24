@@ -190,3 +190,9 @@ Development Changelog
 
         Postprocessing no longer fails with ``ArrowInvalid: Invalid null value`` when setting
         ``apply_upgrade.reference_scenario`` on pandas 3.
+
+    .. change::
+        :tags: local, bugfix
+
+        ``buildstock_local --measures_only`` no longer fails when ``baseline.custom_gems`` is set.
+        The option was inserted between ``--bundle`` and the Gemfile path.

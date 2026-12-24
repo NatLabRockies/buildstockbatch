@@ -163,3 +163,32 @@ def test_local_simulation_timeout(mocker):
             err_log_re.search(failed_job.read())
 
         sleep_mock.assert_called_once_with(20)
+
+
+@pytest.mark.parametrize("custom_gems", [False, True])
+def test_measures_only_is_an_option_of_run(mocker, tmp_path, custom_gems):
+    """With custom gems, --measures_only used to split --bundle from its Gemfile path."""
+    run = mocker.patch("buildstockbatch.local.subprocess.run")
+    mocker.patch.object(LocalBatch, "openstudio_exe", return_value="openstudio")
+    mocker.patch.object(LocalBatch, "create_osw", return_value={})
+    mocker.patch.object(LocalBatch, "get_reporting_measures", return_value=[])
+    mocker.patch.object(LocalBatch, "cleanup_sim_dir")
+    mocker.patch("buildstockbatch.local.postprocessing.read_simulation_outputs", return_value={})
+    buildstock_dir = tmp_path / "buildstock"
+    (buildstock_dir / "resources").mkdir(parents=True)
+
+    LocalBatch.run_building(
+        str(buildstock_dir),
+        str(tmp_path / "weather"),
+        str(tmp_path / "results"),
+        measures_only=True,
+        n_datapoints=1,
+        cfg={"baseline": {"custom_gems": custom_gems}},
+        low_disk=False,
+        i=1,
+    )
+
+    cmd = run.call_args[0][0]
+    assert cmd[cmd.index("run") + 1] == "--measures_only"
+    if custom_gems:
+        assert cmd[cmd.index("--bundle") + 1].endswith("Gemfile")
