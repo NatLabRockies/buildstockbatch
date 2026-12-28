@@ -193,6 +193,7 @@ Development Changelog
 
     .. change::
         :tags: local, bugfix
+        :pullreq: 553
 
         ``buildstock_local --measures_only`` no longer fails when ``baseline.custom_gems`` is set.
         The option was inserted between ``--bundle`` and the Gemfile path.
