@@ -153,7 +153,7 @@ class LocalBatch(BuildStockBatchBase):
             # if cfg.get('baseline', dict()).get('custom_gems', False):
             #     run_cmd.insert(8, '--measures_only')
             # else:
-            run_cmd.insert(2, "--measures_only")
+            run_cmd.insert(run_cmd.index("run") + 1, "--measures_only")
 
         env_vars = {}
         env_vars.update(os.environ)
